@@ -48,6 +48,10 @@ pub async fn require_entra_auth(request: Request, next: Next) -> Response {
 
 /// Core auth-check logic, factored out so it can be unit-tested without
 /// requiring a running `Next` handler or global Entra config.
+// The error is the HTTP response the middleware returns as it is, so it is
+// larger than Clippy's default threshold for `result_large_err`. Boxing it
+// would add an allocation to every rejected request for no benefit.
+#[allow(clippy::result_large_err)]
 async fn extract_and_validate(
     headers: &axum::http::HeaderMap,
     config: &EntraConfig,
