@@ -412,7 +412,7 @@ fn coalesce_multiple_input_rows() {
     seed_people(&store);
     let r = run(&store, "g.V().coalesce(values('name'))");
     let vals = all_values(&r);
-    let names: Vec<&str> = vals.iter().map(|v| as_str(v)).collect();
+    let names: Vec<&str> = vals.iter().map(as_str).collect();
     assert_eq!(names.len(), 4, "one name per person");
     assert!(names.contains(&"Alice"));
     assert!(names.contains(&"Bob"));
