@@ -13,6 +13,9 @@
 //
 //     GQL_REDIS_URL=redis://127.0.0.1:6379 \
 //       cargo test -p sd2-redis-store --test concurrent_writers -- --ignored
+//
+// Against a cluster, also set `GQL_REDIS_CLUSTER_NODES`: the store then runs
+// in cluster mode and the tests read its keys through a cluster connection.
 
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -236,15 +239,14 @@ fn a_held_graph_write_lock_does_not_hold_up_entity_writes() {
     store.create_graph(&graph).expect("create graph");
     let prefix = std::env::var("GQL_REDIS_KEY_PREFIX").unwrap_or_default();
     let lock_key = format!("{prefix}G:{{{graph}}}:write_lock");
-    let client = Client::open(redis_url().as_str()).expect("redis client");
-    let mut conn = client.get_connection().expect("redis connection");
+    let mut conn = redis_conn();
     let set: Option<String> = redis::cmd("SET")
         .arg(&lock_key)
         .arg("someone-else")
         .arg("NX")
         .arg("PX")
         .arg(30_000)
-        .query(&mut conn)
+        .query(&mut *conn)
         .expect("hold the graph lock");
     assert_eq!(set.as_deref(), Some("OK"));
 
@@ -291,7 +293,7 @@ fn a_held_graph_write_lock_does_not_hold_up_entity_writes() {
 
     redis::cmd("DEL")
         .arg(&lock_key)
-        .query::<()>(&mut conn)
+        .query::<()>(&mut *conn)
         .expect("release the held lock");
     store.delete_graph(&graph).expect("delete graph");
 }
@@ -364,11 +366,26 @@ const DELETE_RACE_WRITERS: usize = 16;
 /// The longest a write may take to give up once its graph or node is gone.
 const PROMPT: Duration = Duration::from_secs(5);
 
-fn redis_conn() -> redis::Connection {
-    Client::open(redis_url().as_str())
-        .expect("redis client")
-        .get_connection()
-        .expect("redis connection")
+/// A connection for the tests' own reads of the store's keys. With
+/// `GQL_REDIS_CLUSTER_NODES` set, the store runs in cluster mode and a
+/// graph's keys can live on any node, so the reads go through a cluster
+/// connection; otherwise they go to `GQL_REDIS_URL`.
+fn redis_conn() -> Box<dyn redis::ConnectionLike> {
+    if let Ok(nodes) = std::env::var("GQL_REDIS_CLUSTER_NODES") {
+        let nodes: Vec<&str> = nodes.split(',').map(str::trim).collect();
+        return Box::new(
+            redis::cluster::ClusterClient::new(nodes)
+                .expect("cluster client")
+                .get_connection()
+                .expect("cluster connection"),
+        );
+    }
+    Box::new(
+        Client::open(redis_url().as_str())
+            .expect("redis client")
+            .get_connection()
+            .expect("redis connection"),
+    )
 }
 
 fn key_prefix() -> String {
@@ -448,7 +465,7 @@ fn writers_racing_a_graph_delete_leave_no_keys_behind() {
         let fence = format!("{prefix}G:{{{graph}}}:write_lock_fence");
         let mut left: Vec<String> = redis::cmd("KEYS")
             .arg(format!("{prefix}G:{{{graph}}}:*"))
-            .query(&mut conn)
+            .query(&mut *conn)
             .expect("list the graph's keys");
         left.retain(|key| key != &fence);
         left.sort();
@@ -530,19 +547,19 @@ fn batch_edges_whose_endpoint_is_deleted_fail_at_once() {
     let mut conn = redis_conn();
     let edges: Vec<String> = redis::cmd("SMEMBERS")
         .arg(format!("{prefix}G:{{{graph}}}:edges"))
-        .query(&mut conn)
+        .query(&mut *conn)
         .expect("read the edge manifest");
     for edge in edges {
         let (src, dst): (String, String) = redis::cmd("HMGET")
             .arg(format!("{prefix}G:{{{graph}}}:edge:{edge}"))
             .arg("src")
             .arg("dst")
-            .query(&mut conn)
+            .query(&mut *conn)
             .expect("read an edge");
         for node in [src, dst] {
             let exists: i64 = redis::cmd("EXISTS")
                 .arg(format!("{prefix}G:{{{graph}}}:node:{node}"))
-                .query(&mut conn)
+                .query(&mut *conn)
                 .expect("check an end node");
             assert_eq!(
                 exists, 1,
