@@ -36,7 +36,7 @@ var api = builder
 // In local dev the React SPA is served by the Vite dev server on port 5173.
 // Excluded from the Aspire manifest — it is not deployed by Aspire.
 builder
-    .AddNpmApp(
+    .AddJavaScriptApp(
         "sedan-spa",
         Path.Combine(builder.AppHostDirectory, "..", "..", "sedan-web"),
         "dev")
