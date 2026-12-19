@@ -190,6 +190,9 @@ impl RedisLimiter {
 
 // -- Combined rate limiter ---------------------------------------------------
 
+// Only ever held once, in the process-wide `OnceLock` below, so the size gap
+// between variants costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum AuthRateLimiter {
     InMemory(InMemoryLimiter),
     Redis(RedisLimiter),

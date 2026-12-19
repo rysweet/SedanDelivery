@@ -355,7 +355,10 @@ fn choose_two_arg_without_else() {
         "g.V().choose(has('name','Alice'), values('age')).count()",
     );
     // Alice → 30 (from values('age')), others pass through as nodes → 4 total.
-    assert!(as_int(first_value(&r)) >= 1, "should have at least 1 result");
+    assert!(
+        as_int(first_value(&r)) >= 1,
+        "should have at least 1 result"
+    );
 }
 
 #[test]
@@ -368,7 +371,10 @@ fn choose_three_arg_all_false() {
         "g.V().choose(has('name','NOBODY'), values('age'), constant(-1))",
     );
     let ints: Vec<i64> = all_values(&r).iter().map(as_int).collect();
-    assert!(ints.iter().all(|&i| i == -1), "all should be -1; got {ints:?}");
+    assert!(
+        ints.iter().all(|&i| i == -1),
+        "all should be -1; got {ints:?}"
+    );
     assert_eq!(ints.len(), 4, "one result per person");
 }
 
@@ -404,10 +410,7 @@ fn coalesce_first_match_wins_over_second() {
 fn coalesce_multiple_input_rows() {
     let store = fresh_store();
     seed_people(&store);
-    let r = run(
-        &store,
-        "g.V().coalesce(values('name'))",
-    );
+    let r = run(&store, "g.V().coalesce(values('name'))");
     let vals = all_values(&r);
     let names: Vec<&str> = vals.iter().map(|v| as_str(v)).collect();
     assert_eq!(names.len(), 4, "one name per person");
