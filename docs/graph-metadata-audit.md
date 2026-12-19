@@ -92,7 +92,10 @@ The audit is intentionally conservative:
 
 2. **Repair phase (write lock, only when `repair=true`)**  
    Re-check every candidate under the graph write lock and prune only members
-   that are still stale.
+   that are still stale. Node and edge writes do not take that lock, so the
+   prune is one guarded commit that applies only while every pruned member's
+   backing set is still empty (or its propidx key still absent); when a write
+   got there first, the repair re-checks and tries again.
 
 This keeps lock hold time short while avoiding time-of-check/time-of-use races
 on the actual pruning step.
@@ -137,7 +140,7 @@ decision or an explicit `delete_graph` retry — not an audit-side auto-clear.
 
 With `repair=false`, the `stale*` arrays are the lock-free read-phase findings.
 With `repair=true`, they are the subset revalidated under the graph write lock
-and pruned.
+and pruned in a guarded commit.
 
 ## Errors
 

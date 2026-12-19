@@ -226,9 +226,11 @@ The expected healthy result is:
 
 ### No transaction atomicity across a slot-local pipeline
 
-SedanDelivery does **not** use `MULTI/EXEC` in cluster mode. A connection drop
-mid-pipeline can still leave partial state. The write lock prevents conflicting
-writers from interleaving, but it does not turn a batch into a transaction.
+SedanDelivery does **not** use `MULTI/EXEC` in cluster mode. Each node or edge
+write is one slot-local Lua script (a guarded commit), so it is applied whole
+or not at all. A batch is one commit per chunk: a connection drop part-way
+through a batch can leave its earlier chunks applied, and other writers may
+commit between its chunks.
 
 ### Metadata registries are membership hints
 

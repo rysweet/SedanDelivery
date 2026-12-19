@@ -37,8 +37,6 @@ fn release_held(
 struct AcquiredLocks {
     /// `(lock_key, token)` pairs in acquisition order.
     held: Vec<(String, String)>,
-    /// Fence value bumped during the graph-lock acquisition (F1).
-    fence: u64,
 }
 
 impl RedisGraphStore {
@@ -53,13 +51,10 @@ impl RedisGraphStore {
     ) -> Result<Option<AcquiredLocks>, StorageError> {
         let mut held: Vec<(String, String)> = Vec::with_capacity(1 + sub_lock_keys.len());
 
-        let fence = match lock::acquire_with_fence(conn, graph_lock_key, graph_fence_key, ttl_ms)? {
-            Some((token, fence)) => {
-                held.push((graph_lock_key.to_string(), token));
-                fence
-            }
+        match lock::acquire_with_fence(conn, graph_lock_key, graph_fence_key, ttl_ms)? {
+            Some((token, _fence)) => held.push((graph_lock_key.to_string(), token)),
             None => return Ok(None),
-        };
+        }
 
         for lock_key in sub_lock_keys {
             match lock::acquire(conn, lock_key, ttl_ms) {
@@ -74,7 +69,7 @@ impl RedisGraphStore {
                 }
             }
         }
-        Ok(Some(AcquiredLocks { held, fence }))
+        Ok(Some(AcquiredLocks { held }))
     }
 
     /// Acquire the graph write lock plus the requested scoped lock (if any),
@@ -134,8 +129,7 @@ impl RedisGraphStore {
                     metrics::counter!(REDIS_WRITE_LOCK_ACQUIRE_SUCCESSES_TOTAL).increment(1);
                     metrics::histogram!(REDIS_WRITE_LOCK_ACQUIRE_WAIT_SECONDS)
                         .record(lock_started_at.elapsed().as_secs_f64());
-                    let mut locked_conn =
-                        LockedRedisConn::new(conn, graph, acquired.held, acquired.fence, ttl_ms);
+                    let mut locked_conn = LockedRedisConn::new(conn, graph, acquired.held, ttl_ms);
                     let result = work
                         .take()
                         .expect("write-lock closure must execute at most once")(

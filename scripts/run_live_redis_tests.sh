@@ -106,11 +106,11 @@ if [ "$SKIP_STANDALONE" != "1" ]; then
     fi
     ok "Standalone Valkey ready."
 
-    log "Running --ignored tests against standalone (cluster_write_path, metadata_audit)..."
+    log "Running --ignored tests against standalone (cluster_write_path, metadata_audit, concurrent_writers)..."
     set +e
     GQL_REDIS_URL="redis://127.0.0.1:${STANDALONE_PORT}" \
         cargo test -p sd2-redis-store --test cluster_write_path --test metadata_audit \
-        -- --ignored --nocapture ${CARGO_TEST_FLAGS}
+        --test concurrent_writers -- --ignored --nocapture ${CARGO_TEST_FLAGS}
     RC=$?
     set -e
     if [ "$RC" -ne 0 ]; then

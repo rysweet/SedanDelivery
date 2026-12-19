@@ -13,8 +13,7 @@ what residual risks still remain.
 - [The Problem: Cluster-Unsafe Pipelines and Metadata Reads](#the-problem-cluster-unsafe-pipelines-and-metadata-reads)
 - [The Fix](#the-fix)
 - [What Keeps Writes Correct](#what-keeps-writes-correct)
-- [Fencing Tokens](#fencing-tokens)
-- [Lua-Atomic Hot Writes](#lua-atomic-hot-writes)
+- [Guarded Commits](#guarded-commits)
 - [Registry Validation (SCARD Batching)](#registry-validation-scard-batching)
 - [Pipeline Slot Guard](#pipeline-slot-guard)
 - [Residual Risk](#residual-risk)
@@ -121,26 +120,20 @@ content inside `{...}`, so all keys for graph `g` land on the same slot.
 
 That means a per-graph batch does **not** fan out across shards.
 
-### 2. Write-lock serialization
+### 2. Guarded commits instead of a graph write lock
 
-Read-modify-write operations still take the per-graph lock:
+Node and edge writes take no lock. Each write reads what it needs, computes
+its changes, and sends them as one Lua script, a *guarded commit*. The script
+first checks that the state the changes were computed from is unchanged, and
+only then applies every change. If a check fails, nothing is written, and the
+write reads again and computes a fresh commit. Writers on one graph therefore
+neither wait for each other nor fail because another writer was busy; two
+writers that change the same node take turns. See
+[Guarded Commits](#guarded-commits).
 
-```text
-G:{g}:write_lock
-```
-
-The lock prevents competing writers from interleaving destructive operations on
-the same graph while a batch is in flight.
-
-Long-running same-graph write paths now renew that lease while they walk large
-sets or batch loops. A write only reports success if it still proves lock
-ownership at release time; if the lease was lost, the caller sees
-`TransactionConflict` instead of a false success.
-
-Some hot mutators also take a narrower node/edge-scoped lock key, but that is
-currently an extra ownership marker layered on top of `G:{g}:write_lock`, not a
-same-graph concurrency feature. Writes within one graph still serialize through
-the per-graph lock today.
+Only graph-level operations take the per-graph lock `G:{g}:write_lock`:
+`create_graph`, `delete_graph`, `create_index`, `drop_index`, metadata repair
+and `finalize_delete`. See [The Write Lock](#the-write-lock).
 
 `delete_graph` also uses a temporary marker:
 
@@ -164,83 +157,74 @@ relationship type in query planning.
 
 ---
 
-## Fencing Tokens
+## Guarded Commits
 
-The per-graph write lock now carries two values, not one:
+Every node and edge write is one guarded commit: a list of *guards* and a list
+of *changes*, sent to `GUARDED_COMMIT_SCRIPT` in
+`sd2-redis-store/src/writes/commit.rs`.
 
-- **Lease token** — UUIDv4 stored at `G:{g}:write_lock` (unchanged from #745)
-- **Fence** — `u64` from `INCR G:{g}:write_lock_fence` (hash-tagged on `{g}`,
-  same slot as the lock)
+| Guard | Holds when |
+|---|---|
+| `F key field value` | field `field` of hash `key` equals `value` (or is absent) |
+| `V key value` | string `key` equals `value` (or is absent) |
+| `E key 1\|0` | `key` exists (or does not) |
+| `S key members...` | set `key` holds exactly these members |
 
-Every successful `try_acquire_write_locks` call returns
-`HeldRedisLock { key, token, fence_key, fence }`. Both halves are validated
-server-side via Lua at two checkpoints:
+The changes are `HSET`, `SADD`, `SREM`, `DEL`, `INCR` and `FLOOR` (raise a
+sequence counter to at least a value). The script checks every guard, then
+checks that every change is well formed, and applies the changes only when
+both hold. Lua scripts run without interleaving on their slot, and every key
+of a commit carries the graph's `{g}` hash tag, so a commit is atomic in
+standalone and cluster mode alike. A reader never sees a node without its
+label sets, or an edge without both adjacency entries.
 
-1. **Lease renew** — `CAS_RENEW_SCRIPT` extends to require both the lock key's
-   value to match the lease token *and* the fence key's value to match the
-   acquired fence. A stale fence returns the sentinel `-2`, distinct from the
-   lease-mismatch sentinel `0`.
-2. **Inside every Lua hot-write** — the fence key is passed as an additional
-   `KEYS` entry (for slot-affinity enforcement) and the expected fence value
-   as an `ARGV` entry. The first action of `NODE_CREATE_WITH_LABELS_SCRIPT`
-   and `EDGE_CREATE_WITH_ADJACENCY_SCRIPT` is to compare the live counter
-   against the expected value and `redis.error_reply('STALE_FENCE')` on
-   mismatch.
+What each write guards:
 
-Either condition surfaces as `StorageError::LockFenced { graph }`, mapped to:
+| Write | Guards |
+|---|---|
+| Every node and edge write | the graph's fence counter `G:{g}:write_lock_fence` still holds the value read before the graph's existence was checked, and `G:{g}:_deleting` is absent |
+| Every node write | the sets of indexes in use (`G:{g}:indexes`) and being built (`G:{g}:indexes_building`) are the ones read, so no property-index entry is missed |
+| Create node or edge | the new node or edge key is absent; for an edge, both end nodes exist |
+| Set or remove properties, add or remove labels | the node's `labels` and `props` fields (or the edge's `props`) are the ones read |
+| Delete node | the node's `labels` and `props` and its adjacency sets are the ones read; `DETACH DELETE` removes those edges in the same commit |
+| Delete edge | the edge exists |
+| Batch create | one commit per chunk of `GQL_REDIS_BATCH_PIPELINE_CHUNK_SIZE` items, with the same guards for each item |
 
-- REST: `423 Locked` with `{"error":"lock_fenced","graph":"<name>"}`
-- Bolt: `Neo.TransientError.Transaction.LockClientStopped`
-- Redis module: `-FENCED <graph>` RESP error
+When a guard fails, the write reads again and builds a new commit after a
+random pause of at most 20 ms. When what it reads shows that the write can no
+longer succeed (the graph or a node is gone, or an ID is taken), it fails with
+`GraphNotFound`, `NodeNotFound` or `ConstraintViolation` instead. A write
+whose guards keep failing for 30 s fails with `TransactionConflict`.
 
-`LockFenced` is **not** `TransactionConflict`. Conflict means "lease lost",
-fence means "lease lost and a server-side counter proved it." The new
-`sd2_redis_lock_fence_rejected_total{graph}` counter is reported separately and
-is **not** classified as a backend error — `scripts/test-resharding-resilience.sh`
-explicitly verifies this so fencing never trips the zero-backend-errors gate.
+### The fence counter
 
-### Threading scope
+`G:{g}:write_lock_fence` moves on whenever a graph-level operation takes the
+graph lock, and again in the same step in which `delete_graph` or
+`finalize_delete` clears the `_deleting` marker (after the graph name has left
+the registry). A write reads the counter, then checks that the graph exists,
+and guards the value it read. A write that checked the graph before a delete
+finished can therefore not land after it, and a write that checks afterwards
+finds the graph gone: no write lands in a deleted graph. Automatic IDs are
+reserved by `GUARDED_INCRBY_SCRIPT` under the same two guards, so a racing
+writer cannot bring back the sequence counter of a deleted graph either.
 
-The fence is validated at lease-renewal cadence and inside Lua hot-writes,
-**not** on every individual `redis::cmd("HSET" | "SADD" | ...)` site. That is
-the documented hybrid model: a stalled writer is detected within one renewal
-interval, bounded by `lock_ttl / 3` (≈ 1.7 s with the default 5 s lease), and
-any partial writes between checkpoints are bounded by the same lease-loss
-window already documented in ADR-005. The bound has not changed; the fence
-makes detection deterministic and gives operators a distinct metric.
+The counter is no longer threaded through a lease, and the store no longer
+returns `StorageError::LockFenced`.
 
----
+### Index builds alongside writes
 
-## Lua-Atomic Hot Writes
+`create_index` first adds the new index to `G:{g}:indexes_building`; from
+that commit on, every node write keeps the new index up to date. The build
+then fills the index from the existing nodes in guarded chunks (each chunk
+guards the `labels` and `props` of the nodes it indexes) and finally moves the
+index from `indexes_building` to `indexes` in one commit. `drop_index`
+removes it from both sets in one commit.
 
-Single-entity creates that previously executed as multi-key cluster pipelines
-are now slot-local Lua scripts:
+### Batches
 
-| Path | Source | Script |
-|---|---|---|
-| `CREATE (n:Label1:Label2 {props})` (one node) | `sd2-redis-store/src/writes/nodes/create.rs` | `NODE_CREATE_WITH_LABELS_SCRIPT` |
-| `CREATE (a)-[:R {props}]->(b)` (one edge) | `sd2-redis-store/src/writes/edges/create.rs` | `EDGE_CREATE_WITH_ADJACENCY_SCRIPT` |
-
-Because all keys touched by either script share the `{g}` hash tag, the script
-runs inside a single Redis slot and is fully atomic. This closes the previously
-documented partial-write windows where:
-
-- a `MATCH (n:Label)` could see a node before its label set update landed, or
-- a `MATCH (a)-[:R]->(b)` could see the edge hash before the reverse adjacency
-  was written.
-
-Scripts are dispatched via `redis::Script::new(...)` (lazy `EVALSHA` with
-`NOSCRIPT` fallback), and they are the **only** Lua surface that takes a fence
-argument. KEYS are populated exclusively from `keys::*` helpers; ARGV never
-contains an executable expression.
-
-### What is not Lua-ified
-
-Bulk and manifest paths are intentionally untouched — `UNWIND ... CREATE`
-batches, `LOAD CSV` imports, and `delete_graph` cleanup walks remain
-slot-local pipelines. They inherit fence protection at lease-renewal cadence
-(see above). The trade-off is documented in
-[ADR-005](ADR-005-cluster-pipeline-atomicity).
+Batch writes (`UNWIND ... CREATE`, bulk imports) are one guarded commit per
+chunk. Each chunk is all or nothing, but a batch larger than one chunk is not:
+another writer may commit between two chunks of the same batch.
 
 ---
 
@@ -286,23 +270,14 @@ pipelines and registry co-pipelining both panic in debug builds.
 
 ## Residual Risk
 
-### Partial write on TCP disconnect (LOW)
+### Partial batch on failure (LOW)
 
-Cluster-safe routing does **not** imply transaction atomicity. If the TCP
-connection drops after some pipeline commands have been delivered, partial state
-is still possible.
-
-Examples:
-
-- node hash written, but some label updates missing
-- edge hash written, but adjacency sets incomplete
-- some delete/index cleanup commands applied, but not all
-
-This is an accepted trade-off of slot-local pipelining without `MULTI/EXEC`.
-The write lock prevents cross-writer corruption, but it cannot prevent a single
-writer's transport failure mid-batch. Manifest-first node/edge writes plus the
-`_propidx` cleanup manifest are what make post-failure graph deletion recoverable
-without a cluster-unsafe keyspace scan.
+A single node or edge write is one script, so it is applied whole or not at
+all, even when the connection drops; the caller may then not learn whether it
+was applied. A batch larger than one chunk is applied chunk by chunk, so a
+failure part-way leaves the earlier chunks applied. Each chunk writes its
+entities together with their manifest entries, so `delete_graph` can still
+find and remove everything without a cluster-unsafe keyspace scan.
 
 ### Stale registry members (LOW)
 
@@ -313,9 +288,11 @@ real per-label / per-reltype sets before use.
 Explicit cleanup is available through the Redis-only
 `POST /admin/graphs/{name}/audit` route and the underlying
 `RedisGraphStore::audit_graph_metadata(..., repair=true)` API. That repair path
-stays graph-scoped, uses the graph write lock for mutations, and re-checks
-candidate `_labels`, `_reltypes`, and `_propidx` members under the lock before
-pruning them.
+stays graph-scoped and takes the graph write lock, so it does not run alongside
+other graph-level operations. Node and edge writes do not take that lock, so
+the prune itself is a guarded commit: it removes a `_labels`, `_reltypes` or
+`_propidx` member only while the backing set is still empty (or the propidx key
+still absent), and reads again when a write got there first.
 
 `_deleting` is treated more conservatively than the other registries: audit does
 not resume deletion and does not clear an active marker while graph-owned
@@ -334,7 +311,10 @@ commands.
 ## The Write Lock
 
 `G:{g}:write_lock` remains a CAS-protected distributed lock implemented in
-`lock.rs`.
+`lock.rs`. Only graph-level operations take it: `create_graph`,
+`delete_graph`, `create_index`, `drop_index`, metadata repair and
+`finalize_delete`. Node and edge writes do not (see
+[Guarded Commits](#guarded-commits)).
 
 ### Acquire
 
@@ -368,8 +348,8 @@ else
 end
 ```
 
-That keeps `create_index`, `drop_index`, `delete_graph`, and other large
-same-graph mutations from silently outliving their lease.
+That keeps `create_index`, `drop_index` and `delete_graph` from silently
+outliving their lease.
 
 ---
 
@@ -383,6 +363,16 @@ existing `/metrics` surfaces:
 
 The metrics intentionally use only low-cardinality labels. There is no graph
 name, tenant, or user label on any of these series.
+
+The write-lock series below cover graph-level operations only. Node and edge
+writes take no lock; their retries are counted by two other series:
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `redis_write_commit_conflicts_total` | Counter | Guarded commits that found the state they read already changed and were computed again. Rises with the number of writers changing the same entities. |
+| `redis_write_commit_exhausted_total` | Counter | Writes that gave up with `TransactionConflict` after their guards kept failing for 30 s. Should stay at zero. |
+
+Graph-level write-lock series:
 
 | Metric | Type | Meaning |
 |--------|------|---------|
@@ -562,10 +552,11 @@ cargo test -p sd2-redis-store
 
 In addition to the pre-existing suites, this now runs:
 
-- `tests/fence_token.rs` — stale fence rejected at renew and inside Lua hot-writes
-- `tests/lua_hot_writes.rs` — node+labels and edge+adjacency atomicity under
-  simulated mid-write failure (no orphaned node-without-labels or
-  edge-without-adjacency)
+- `tests/concurrent_writers.rs`: thirty writers on one graph are never
+  refused and lose no write; a held graph lock does not hold up node and edge
+  writes; an index built during writes matches the nodes; writers racing
+  `delete_graph` leave no key behind; edge batches whose end nodes are deleted
+  fail at once
 - `tests/pipeline_slot_guard.rs` — cross-slot pipeline panics in debug;
   registry co-pipelining is rejected
 - `tests/finalize_delete.rs` — happy path, 409 on live graph, idempotent 404,
@@ -609,8 +600,6 @@ The validated result for the final fix was:
 - `0` label-mutation errors during the reshard window
 - post-reshard read-back matched the write count
 - `0` backend errors reported via `/metrics`
-- any `sd2_redis_lock_fence_rejected_total` increments are explicitly **not**
-  counted in `sedandelivery_bolt_backend_errors_total`
 
 ### External write-lock telemetry check
 
@@ -619,7 +608,8 @@ The validated result for the final fix was:
 ```
 
 This validator starts a local Redis-backed Bolt instance, forces both transient
-and sustained write-lock contention through Bolt, and confirms `/metrics`
+and sustained write-lock contention through Bolt (with `CREATE INDEX`, a
+graph-level operation), and confirms `/metrics`
 classifies successful lock acquisition, contention timeouts, and genuine
 acquire-stage backend failures separately.
 

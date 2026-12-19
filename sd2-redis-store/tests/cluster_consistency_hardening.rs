@@ -3,11 +3,12 @@
 //! These tests capture the contract for the six-part hardening package
 //! tracked under issue #1769:
 //!
-//!   F1. FENCING TOKENS on `G:{g}:write_lock`. A monotonic per-graph fence
-//!       counter is bumped on lock acquire; a stalled writer whose lease was
-//!       stolen MUST fail closed when it tries to renew or to land further
-//!       writes via a Lua-atomic hot-write script.
-//!   F2. LUA-ATOMIC HOT WRITE PATHS for node+labels and edge+adjacency.
+//!   F1. STALE WRITERS. Originally fencing tokens on `G:{g}:write_lock`.
+//!       Node and edge writes now take no lock: each is a guarded commit
+//!       (`src/writes/commit.rs`) that applies only if the state it read is
+//!       unchanged, so a stalled writer cannot land a stale write.
+//!   F2. ATOMIC WRITE PATHS for node+labels and edge+adjacency (now one
+//!       guarded commit per write).
 //!       After a successful single-node or single-edge create, NO concurrent
 //!       reader may observe a node whose labels are missing from the label
 //!       index, or an edge whose reverse adjacency is missing.
@@ -62,10 +63,9 @@ fn props(entries: &[(&str, Value)]) -> IndexMap<String, Value> {
 
 // ── F1. Fence-token rejection (stale token must fail closed) ───────────────
 
-/// After a writer's lock is stolen via TTL expiry, every subsequent mutating
-/// call from the original writer MUST fail closed. The fence-token model
-/// promises that even Lua-atomic hot writes invoked by the stalled writer
-/// reject with `STALE_FENCE` server-side, so partial late writes cannot land.
+/// A stalled writer MUST NOT land a partial or stale write. Writes are now
+/// guarded commits that check the state they read in the same step as their
+/// changes (originally: a fence token checked inside Lua hot-writes).
 ///
 /// We exercise this by:
 ///   1. Writer A acquires the per-graph write lock (implicit on first write).

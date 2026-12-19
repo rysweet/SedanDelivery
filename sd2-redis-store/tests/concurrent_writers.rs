@@ -356,3 +356,199 @@ fn an_index_built_during_writes_matches_the_nodes() {
     }
     store.delete_graph(&graph).expect("delete graph");
 }
+
+/// Rounds of `writers_racing_a_graph_delete_leave_no_keys_behind`.
+const DELETE_ROUNDS: usize = 25;
+/// Writers per round of `writers_racing_a_graph_delete_leave_no_keys_behind`.
+const DELETE_RACE_WRITERS: usize = 16;
+/// The longest a write may take to give up once its graph or node is gone.
+const PROMPT: Duration = Duration::from_secs(5);
+
+fn redis_conn() -> redis::Connection {
+    Client::open(redis_url().as_str())
+        .expect("redis client")
+        .get_connection()
+        .expect("redis connection")
+}
+
+fn key_prefix() -> String {
+    std::env::var("GQL_REDIS_KEY_PREFIX").unwrap_or_default()
+}
+
+/// Writers that are creating nodes and edges while their graph is deleted
+/// stop at once with `GraphNotFound` or `NodeNotFound`, and no key of the
+/// graph is left behind once they have stopped (apart from the graph lock's
+/// fence counter, which outlives the graph on purpose).
+#[test]
+#[ignore = "requires a running Redis at GQL_REDIS_URL or REDIS_URL"]
+fn writers_racing_a_graph_delete_leave_no_keys_behind() {
+    let store = store();
+    let mut conn = redis_conn();
+    let prefix = key_prefix();
+    for round in 0..DELETE_ROUNDS {
+        let graph = unique_graph("delete-race");
+        store.create_graph(&graph).expect("create graph");
+        let barrier = Arc::new(Barrier::new(DELETE_RACE_WRITERS + 1));
+        let handles: Vec<_> = (0..DELETE_RACE_WRITERS)
+            .map(|writer| {
+                let store = store.clone();
+                let graph = graph.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let started = Instant::now();
+                    let mut last: Option<NodeId> = None;
+                    loop {
+                        if started.elapsed() > Duration::from_secs(60) {
+                            return (None, Instant::now());
+                        }
+                        let id = match store.create_node(
+                            &graph,
+                            vec!["Item".to_string()],
+                            props(&[("writer", int(writer))]),
+                        ) {
+                            Ok(id) => id,
+                            Err(error) => return (Some(error), Instant::now()),
+                        };
+                        if let Some(previous) = last {
+                            if let Err(error) =
+                                store.create_edge(&graph, previous, id, "NEXT".into(), props(&[]))
+                            {
+                                return (Some(error), Instant::now());
+                            }
+                        }
+                        last = Some(id);
+                    }
+                })
+            })
+            .collect();
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(1 + (round % 4) as u64));
+        store.delete_graph(&graph).expect("delete_graph");
+        let deleted_at = Instant::now();
+
+        for handle in handles {
+            let (error, stopped_at) = handle.join().expect("writer thread should not panic");
+            let error = error.expect("a writer kept writing for 60 s after its graph was deleted");
+            assert!(
+                matches!(
+                    error,
+                    cypher_core::error::StorageError::GraphNotFound { .. }
+                        | cypher_core::error::StorageError::NodeNotFound { .. }
+                ),
+                "round {round}: a writer stopped with {error:?}, not GraphNotFound or NodeNotFound"
+            );
+            assert!(
+                stopped_at.saturating_duration_since(deleted_at) < PROMPT,
+                "round {round}: a writer took {:?} to stop after its graph was deleted",
+                stopped_at.saturating_duration_since(deleted_at)
+            );
+        }
+
+        let fence = format!("{prefix}G:{{{graph}}}:write_lock_fence");
+        let mut left: Vec<String> = redis::cmd("KEYS")
+            .arg(format!("{prefix}G:{{{graph}}}:*"))
+            .query(&mut conn)
+            .expect("list the graph's keys");
+        left.retain(|key| key != &fence);
+        left.sort();
+        assert!(
+            left.is_empty(),
+            "round {round}: writers racing delete_graph left {} keys behind, e.g. {:?}",
+            left.len(),
+            &left[..left.len().min(5)]
+        );
+    }
+}
+
+/// Batches of edges whose end nodes are being deleted meanwhile either
+/// succeed or fail at once with `NodeNotFound`, and no edge is left pointing
+/// at a node that no longer exists.
+#[test]
+#[ignore = "requires a running Redis at GQL_REDIS_URL or REDIS_URL"]
+fn batch_edges_whose_endpoint_is_deleted_fail_at_once() {
+    const NODES: usize = 300;
+    const BATCHES: usize = 40;
+    const EDGES_PER_BATCH: usize = 40;
+    let store = store();
+    let graph = unique_graph("edge-batch-delete");
+    store.create_graph(&graph).expect("create graph");
+    let ids: Arc<Vec<NodeId>> = Arc::new(
+        store
+            .batch_create_nodes(
+                &graph,
+                (0..NODES)
+                    .map(|n| (vec!["Item".to_string()], props(&[("n", int(n))])))
+                    .collect(),
+            )
+            .expect("create the nodes"),
+    );
+
+    let deleter = {
+        let (store, graph, ids) = (store.clone(), graph.clone(), Arc::clone(&ids));
+        std::thread::spawn(move || {
+            for id in ids.iter() {
+                store
+                    .delete_node(&graph, *id, true)
+                    .expect("detach-delete a node");
+            }
+        })
+    };
+    let failures = run_writers({
+        let (store, graph, ids) = (store.clone(), graph.clone(), Arc::clone(&ids));
+        move |writer, failures| {
+            for batch in 0..BATCHES {
+                let edges = (0..EDGES_PER_BATCH)
+                    .map(|k| {
+                        let src = ids[(writer * 7 + batch * 13 + k * 3) % NODES];
+                        let dst = ids[(writer * 11 + batch * 5 + k * 17 + 1) % NODES];
+                        (src, dst, "LINK".to_string(), props(&[]))
+                    })
+                    .collect();
+                let started = Instant::now();
+                let result = store.batch_create_edges(&graph, edges);
+                let took = started.elapsed();
+                match result {
+                    Ok(_) | Err(cypher_core::error::StorageError::NodeNotFound { .. }) => {}
+                    Err(error) => failures.push(format!("writer {writer}: {error:?}")),
+                }
+                if took >= PROMPT {
+                    failures.push(format!("writer {writer}: a batch took {took:?}"));
+                }
+            }
+        }
+    });
+    deleter.join().expect("deleter should not panic");
+    assert!(
+        failures.is_empty(),
+        "{} edge batches failed or hung while their end nodes were deleted; the first: {}",
+        failures.len(),
+        failures[0]
+    );
+
+    let prefix = key_prefix();
+    let mut conn = redis_conn();
+    let edges: Vec<String> = redis::cmd("SMEMBERS")
+        .arg(format!("{prefix}G:{{{graph}}}:edges"))
+        .query(&mut conn)
+        .expect("read the edge manifest");
+    for edge in edges {
+        let (src, dst): (String, String) = redis::cmd("HMGET")
+            .arg(format!("{prefix}G:{{{graph}}}:edge:{edge}"))
+            .arg("src")
+            .arg("dst")
+            .query(&mut conn)
+            .expect("read an edge");
+        for node in [src, dst] {
+            let exists: i64 = redis::cmd("EXISTS")
+                .arg(format!("{prefix}G:{{{graph}}}:node:{node}"))
+                .query(&mut conn)
+                .expect("check an end node");
+            assert_eq!(
+                exists, 1,
+                "edge {edge} points at node {node}, which was deleted"
+            );
+        }
+    }
+    store.delete_graph(&graph).expect("delete graph");
+}

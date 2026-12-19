@@ -9,14 +9,18 @@ use cypher_core::serde_value::json_to_props;
 use cypher_core::storage::IndexDescriptor;
 use cypher_core::types::Value;
 
+use crate::connection::RedisConn;
 use crate::keys::{
-    key_indexes, key_label, key_node, key_propidx, key_propidx_manifest, value_to_index_key,
-    IDX_SEP,
+    key_graph_deleting, key_graph_lock_fence, key_indexes, key_indexes_building, key_label,
+    key_node, key_propidx, key_propidx_manifest, value_to_index_key, IDX_SEP,
 };
 use crate::lock::WRITE_LOCK_TTL_MS;
 use crate::reads::{for_each_set_page_locked, smembers_threshold};
 use crate::validation::{validate_label, validate_property_key};
-use crate::{LockedRedisConn, RedisGraphStore};
+use crate::writes::commit::{
+    commit_with_retry, guarded_incrby, retry_on_conflict, run_commit, Commit, Plan,
+};
+use crate::RedisGraphStore;
 
 /// Configurable index-building batch size, read from `GQL_REDIS_INDEX_BATCH_SIZE`
 /// env var (default 500, minimum 1).
@@ -43,97 +47,138 @@ impl RedisGraphStore {
         Ok(members.into_iter().collect())
     }
 
-    /// Add a node's properties to all active property indexes.
-    pub(crate) fn index_node_properties(
+    /// Reads the graph's fence counter, then checks that the graph exists
+    /// (`GraphNotFound` otherwise), and returns the counter's value.
+    ///
+    /// The counter moves whenever a graph-level operation takes the graph
+    /// lock, and again in the same step in which `delete_graph` or
+    /// `finalize_delete` clears the `_deleting` marker. A write that guards
+    /// the value read here can therefore not land in a graph that was
+    /// deleted (or deleted and created again) after this check.
+    pub(crate) fn graph_fence(
         &self,
-        conn: &mut LockedRedisConn,
+        conn: &mut dyn ConnectionLike,
         graph: &str,
-        node_id: u64,
-        labels: &[String],
-        properties: &IndexMap<String, Value>,
-    ) -> Result<(), StorageError> {
-        conn.renew_lock()?;
-        let indexes = self.active_indexes(conn.as_mut(), graph)?;
-        if indexes.is_empty() {
-            return Ok(());
-        }
-        let mut pipe = conn.pipeline();
-        let mut has_cmds = false;
-        let manifest_key = self.kp(key_propidx_manifest(graph));
-        for (index, idx_spec) in indexes.iter().enumerate() {
-            if index > 0 && index % 100 == 0 {
-                conn.renew_lock()?;
-            }
-            if let Some((idx_label, idx_prop)) = idx_spec.split_once(IDX_SEP) {
-                if labels.contains(&idx_label.to_string()) {
-                    if let Some(val) = properties.get(idx_prop) {
-                        if !val.is_null() {
-                            let vkey = value_to_index_key(val);
-                            let propidx_key =
-                                self.kp(key_propidx(graph, idx_label, idx_prop, &vkey));
-                            pipe.cmd("SADD")
-                                .arg(&manifest_key)
-                                .arg(&propidx_key)
-                                .ignore();
-                            pipe.cmd("SADD")
-                                .arg(&propidx_key)
-                                .arg(node_id.to_string())
-                                .ignore();
-                            has_cmds = true;
-                        }
-                    }
-                }
-            }
-        }
-        if has_cmds {
-            conn.renew_lock()?;
-            pipe.query::<()>(conn)
-                .map_err(crate::backend_storage_error)?;
-        }
-        Ok(())
+    ) -> Result<Option<String>, StorageError> {
+        let fence: Option<String> = redis::cmd("GET")
+            .arg(self.kp(key_graph_lock_fence(graph)))
+            .query(&mut *conn)
+            .map_err(crate::backend_storage_error)?;
+        self.require_graph_on(conn, graph)?;
+        Ok(fence)
     }
 
-    /// Remove a node's properties from all active property indexes.
-    pub(crate) fn deindex_node_properties(
+    /// Reserves `count` consecutive IDs from counter `seq_key` and returns the
+    /// last one. The counter only moves while the graph still exists and is
+    /// not being deleted, so a writer that races `delete_graph` cannot bring
+    /// back the counter of a deleted graph.
+    pub(crate) fn allocate_ids(
         &self,
-        conn: &mut LockedRedisConn,
+        conn: &mut RedisConn,
         graph: &str,
+        seq_key: &str,
+        count: i64,
+    ) -> Result<i64, StorageError> {
+        let fence_key = self.kp(key_graph_lock_fence(graph));
+        let deleting_key = self.kp(key_graph_deleting(graph));
+        let end = retry_on_conflict(|| {
+            let fence = self.graph_fence(conn.as_mut(), graph)?;
+            guarded_incrby(
+                conn.as_mut(),
+                seq_key,
+                &deleting_key,
+                &fence_key,
+                fence.as_deref(),
+                count,
+            )
+        })?;
+        if end <= 0 || end < count {
+            return Err(StorageError::IdOverflow {
+                graph: graph.to_string(),
+            });
+        }
+        Ok(end)
+    }
+
+    /// Adds to `commit` the guards every entity write carries and returns the
+    /// property indexes the write must keep up to date.
+    ///
+    /// The guards: the graph still exists, no graph-level operation has
+    /// started since it was checked (the fence counter is unchanged; see
+    /// [`Self::graph_fence`]), the graph is not being deleted and, with
+    /// `indexes`, the sets of indexes in use and being built are still the
+    /// ones read here. A write that read the index sets just before
+    /// `create_index` or `drop_index` changed them is therefore retried with
+    /// the new sets, and a write whose graph is gone fails with
+    /// `GraphNotFound` instead of retrying.
+    pub(crate) fn guard_entity_write(
+        &self,
+        conn: &mut dyn ConnectionLike,
+        graph: &str,
+        commit: &mut Commit,
+        indexes: bool,
+    ) -> Result<Vec<String>, StorageError> {
+        let fence = self.graph_fence(&mut *conn, graph)?;
+        commit.value_is(&self.kp(key_graph_lock_fence(graph)), fence.as_deref());
+        commit.exists(&self.kp(key_graph_deleting(graph)), false);
+        if !indexes {
+            return Ok(Vec::new());
+        }
+        let mut specs = Vec::new();
+        for key in [
+            self.kp(key_indexes(graph)),
+            self.kp(key_indexes_building(graph)),
+        ] {
+            let mut members: Vec<String> = redis::cmd("SMEMBERS")
+                .arg(&key)
+                .query(&mut *conn)
+                .map_err(crate::backend_storage_error)?;
+            members.sort();
+            commit.set_is(&key, &members);
+            specs.extend(members);
+        }
+        specs.sort();
+        specs.dedup();
+        Ok(specs)
+    }
+
+    /// Adds to `commit` the property-index entries of a node (`add`), or
+    /// their removal, for the indexes in `indexes` that cover one of
+    /// `labels`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn index_changes(
+        &self,
+        commit: &mut Commit,
+        graph: &str,
+        indexes: &[String],
         node_id: u64,
         labels: &[String],
         properties: &IndexMap<String, Value>,
-    ) -> Result<(), StorageError> {
-        conn.renew_lock()?;
-        let indexes = self.active_indexes(conn.as_mut(), graph)?;
-        if indexes.is_empty() {
-            return Ok(());
-        }
-        let mut pipe = conn.pipeline();
-        let mut has_cmds = false;
-        for (index, idx_spec) in indexes.iter().enumerate() {
-            if index > 0 && index % 100 == 0 {
-                conn.renew_lock()?;
+        add: bool,
+    ) {
+        let manifest_key = self.kp(key_propidx_manifest(graph));
+        for spec in indexes {
+            let Some((idx_label, idx_prop)) = spec.split_once(IDX_SEP) else {
+                continue;
+            };
+            if !labels.iter().any(|label| label == idx_label) {
+                continue;
             }
-            if let Some((idx_label, idx_prop)) = idx_spec.split_once(IDX_SEP) {
-                if labels.contains(&idx_label.to_string()) {
-                    if let Some(val) = properties.get(idx_prop) {
-                        if !val.is_null() {
-                            let vkey = value_to_index_key(val);
-                            pipe.cmd("SREM")
-                                .arg(self.kp(key_propidx(graph, idx_label, idx_prop, &vkey)))
-                                .arg(node_id.to_string())
-                                .ignore();
-                            has_cmds = true;
-                        }
-                    }
-                }
+            let Some(val) = properties.get(idx_prop) else {
+                continue;
+            };
+            if val.is_null() {
+                continue;
+            }
+            let vkey = value_to_index_key(val);
+            let propidx_key = self.kp(key_propidx(graph, idx_label, idx_prop, &vkey));
+            if add {
+                commit.sadd(&manifest_key, [propidx_key.clone()]);
+                commit.sadd(&propidx_key, [node_id.to_string()]);
+            } else {
+                commit.srem(&propidx_key, [node_id.to_string()]);
             }
         }
-        if has_cmds {
-            conn.renew_lock()?;
-            pipe.query::<()>(conn)
-                .map_err(crate::backend_storage_error)?;
-        }
-        Ok(())
     }
 
     // ── GraphStore trait method implementations for indexing ──────────────────
@@ -180,76 +225,81 @@ impl RedisGraphStore {
         validate_property_key(property)?;
         self.with_graph_write_lock(graph, Self::INDEX_BUILD_LOCK_TTL_MS, 10, 100, |conn| {
             self.require_graph_on(conn.as_mut(), graph)?;
-            // Build the index from existing nodes before registering it so query
-            // traffic never sees a partially-populated propidx set.
+            let spec = format!("{label}{IDX_SEP}{property}");
+            let indexes_key = self.kp(key_indexes(graph));
+            let building_key = self.kp(key_indexes_building(graph));
+            // From here on every entity write keeps the new index up to date
+            // (entity writes take no lock), while queries do not use it yet.
+            let mut register = Commit::new();
+            register.sadd(&building_key, [spec.clone()]);
+            run_commit(conn.as_mut(), &register)?;
+
+            // Fill the index from the nodes that carry the label. Each chunk
+            // is one guarded commit over the nodes it indexes, so an entry
+            // never lands for a value a concurrent write has already changed.
             let batch_size = index_batch_size();
             let label_key = self.kp(key_label(graph, label));
             let manifest_key = self.kp(key_propidx_manifest(graph));
             for_each_set_page_locked(conn, &label_key, smembers_threshold(), |conn, node_ids| {
-                for chunk in node_ids.chunks(batch_size) {
+                let ids: Vec<u64> = node_ids
+                    .iter()
+                    .filter_map(|id| id.parse::<u64>().ok())
+                    .collect();
+                for chunk in ids.chunks(batch_size) {
                     conn.renew_lock()?;
-                    let mut valid_ids = Vec::new();
-                    let mut read_pipe = conn.pipeline();
-                    for id_str in chunk {
-                        if let Ok(id) = id_str.parse::<u64>() {
-                            valid_ids.push(id_str.as_str());
+                    commit_with_retry(conn, |conn| {
+                        let mut read_pipe = conn.pipeline();
+                        for id in chunk {
                             read_pipe
                                 .cmd("HMGET")
-                                .arg(self.kp(key_node(graph, id)))
+                                .arg(self.kp(key_node(graph, *id)))
                                 .arg("labels")
                                 .arg("props");
                         }
-                    }
-                    if valid_ids.is_empty() {
-                        continue;
-                    }
-                    let raw: Vec<Vec<Option<String>>> = read_pipe
-                        .query(conn)
-                        .map_err(crate::backend_storage_error)?;
-
-                    let mut write_pipe = conn.pipeline();
-                    let mut has_cmds = false;
-                    for (id_str, fields) in valid_ids.into_iter().zip(raw.iter()) {
-                        if let (Some(Some(_)), Some(Some(props_json))) =
-                            (fields.first(), fields.get(1))
-                        {
-                            if let Ok(properties) = json_to_props(props_json) {
-                                if let Some(val) = properties.get(property) {
-                                    if !val.is_null() {
-                                        let vkey = value_to_index_key(val);
-                                        let propidx_key =
-                                            self.kp(key_propidx(graph, label, property, &vkey));
-                                        write_pipe
-                                            .cmd("SADD")
-                                            .arg(&manifest_key)
-                                            .arg(&propidx_key)
-                                            .ignore();
-                                        write_pipe
-                                            .cmd("SADD")
-                                            .arg(&propidx_key)
-                                            .arg(id_str)
-                                            .ignore();
-                                        has_cmds = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if has_cmds {
-                        write_pipe
-                            .query::<()>(conn)
+                        let raw: Vec<Vec<Option<String>>> = read_pipe
+                            .query(conn)
                             .map_err(crate::backend_storage_error)?;
-                    }
+                        let mut fill = Commit::new();
+                        for (id, fields) in chunk.iter().zip(raw.iter()) {
+                            let (Some(Some(labels_json)), Some(Some(props_json))) =
+                                (fields.first(), fields.get(1))
+                            else {
+                                continue;
+                            };
+                            let labels: Vec<String> =
+                                serde_json::from_str(labels_json).unwrap_or_default();
+                            if !labels.iter().any(|l| l == label) {
+                                continue;
+                            }
+                            let Ok(properties) = json_to_props(props_json) else {
+                                continue;
+                            };
+                            let Some(val) = properties.get(property) else {
+                                continue;
+                            };
+                            if val.is_null() {
+                                continue;
+                            }
+                            let node_key = self.kp(key_node(graph, *id));
+                            fill.field_is(&node_key, "labels", Some(labels_json));
+                            fill.field_is(&node_key, "props", Some(props_json));
+                            let vkey = value_to_index_key(val);
+                            let propidx_key = self.kp(key_propidx(graph, label, property, &vkey));
+                            fill.sadd(&manifest_key, [propidx_key.clone()]);
+                            fill.sadd(&propidx_key, [id.to_string()]);
+                        }
+                        Ok(Plan::Commit(fill, ()))
+                    })?;
                 }
                 Ok(())
             })?;
 
+            // Queries may use the index now that it is complete.
             conn.renew_lock()?;
-            redis::cmd("SADD")
-                .arg(self.kp(key_indexes(graph)))
-                .arg(format!("{label}{IDX_SEP}{property}"))
-                .query::<()>(conn.as_mut())
-                .map_err(crate::backend_storage_error)?;
+            let mut activate = Commit::new();
+            activate.srem(&building_key, [spec.clone()]);
+            activate.sadd(&indexes_key, [spec]);
+            run_commit(conn.as_mut(), &activate)?;
             Ok(())
         })
     }
@@ -265,12 +315,14 @@ impl RedisGraphStore {
         self.with_graph_write_lock(graph, WRITE_LOCK_TTL_MS, 3, 50, |conn| {
             self.require_graph_on(conn.as_mut(), graph)?;
             conn.renew_lock()?;
-            // Remove the metadata entry from the indexes set.
-            redis::cmd("SREM")
-                .arg(self.kp(key_indexes(graph)))
-                .arg(format!("{label}{IDX_SEP}{property}"))
-                .query::<()>(conn.as_mut())
-                .map_err(crate::backend_storage_error)?;
+            // Remove the metadata entry from the indexes in use and in build.
+            // Entity writes that read the old sets are retried by their
+            // guards, so none adds an entry after this point.
+            let spec = format!("{label}{IDX_SEP}{property}");
+            let mut unregister = Commit::new();
+            unregister.srem(&self.kp(key_indexes(graph)), [spec.clone()]);
+            unregister.srem(&self.kp(key_indexes_building(graph)), [spec]);
+            run_commit(conn.as_mut(), &unregister)?;
 
             // Reconstruct propidx keys from the indexed label set. This stays on
             // slot-local graph keys and avoids cluster-unsafe SCAN.
