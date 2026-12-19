@@ -75,7 +75,7 @@ jobs:
           GQL_REDIS_URL: redis://127.0.0.1:6379
         run: |
           cargo test -p sd2-redis-store --test cluster_write_path --test metadata_audit \
-            -- --ignored --nocapture
+            --test concurrent_writers -- --ignored --nocapture
 
   cluster:
     name: 3-Node Valkey Cluster (--ignored)
