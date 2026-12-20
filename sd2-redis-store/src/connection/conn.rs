@@ -176,7 +176,7 @@ impl RedisPipeline {
         self
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn ignore(&mut self) -> &mut Self {
         match self {
             RedisPipeline::Standalone(pipe, _) => {

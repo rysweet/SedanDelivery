@@ -729,7 +729,7 @@ mod tests {
         );
         let props = props.unwrap();
         assert!(
-            !props.as_object().map_or(true, |m| m.is_empty()),
+            !props.as_object().is_none_or(|m| m.is_empty()),
             "vertex properties must not be empty; got: {props}"
         );
     }

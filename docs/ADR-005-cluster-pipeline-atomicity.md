@@ -265,3 +265,38 @@ The user-facing statement of these guarantees lives in
 [Cluster Consistency Contract](cluster-consistency-contract). The Bolt
 projection is in
 [Bolt Spec — Consistency Contract](specs/sedandelivery-bolt-spec#consistency-contract).
+
+---
+
+## Addendum: Guarded Commits Without a Graph Write Lock
+
+Node and edge writes no longer take `G:{g}:write_lock`. With many writers on
+one graph, the lock made every write wait its turn, and writers that waited
+longer than the lock's retry window were refused.
+
+Each node or edge write is now one guarded commit
+(`sd2-redis-store/src/writes/commit.rs`): the write reads without a lock,
+computes its changes, and sends them with *guards* (the state the changes were
+computed from) in one slot-local Lua script. The script applies the changes
+only if every guard still holds; otherwise nothing is written and the write is
+computed again. This replaces the fenced Lua hot-writes of the hardening
+addendum (items 1 and 2): every node and edge write is now atomic, not only
+single creates, and a stalled writer cannot land a stale write because its
+guards are checked in the same step as its changes.
+
+- Graph-level operations (`create_graph`, `delete_graph`, `create_index`,
+  `drop_index`, metadata repair, `finalize_delete`) still take the graph lock
+  among themselves.
+- Every node and edge write guards the graph's fence counter, which
+  graph-level operations move on, and which `delete_graph` and
+  `finalize_delete` also move on in the same step that clears `_deleting`.
+  No write lands in a deleted graph.
+- `create_index` registers a new index in `G:{g}:indexes_building` before
+  filling it, so writes made during the build keep it up to date.
+- Batches are one guarded commit per chunk.
+- The store no longer returns `StorageError::LockFenced`, and the
+  `sd2_redis_lock_fence_rejected_total` metric is gone; guard conflicts are
+  counted by `redis_write_commit_conflicts_total` and
+  `redis_write_commit_exhausted_total`.
+
+See [Cluster Write Safety](cluster-write-safety#guarded-commits).

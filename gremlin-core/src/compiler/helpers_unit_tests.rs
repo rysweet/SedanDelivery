@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cypher_core::ast::{BinaryOp, Direction, Expr, Identifier, Label, RelType, UnaryOp};
+use cypher_core::ast::{BinaryOp, Direction, Expr, Identifier, RelType, UnaryOp};
 use cypher_core::planner::{AggFunction, CreateEdgeSpec, CreatePattern, Operator};
 use cypher_core::types::Value;
 use indexmap::IndexMap;
@@ -58,8 +58,8 @@ mod conversion_tests {
     #[test]
     fn float_to_expr() {
         assert_eq!(
-            gremlin_value_to_expr(&GremlinValue::Float(3.14)),
-            Expr::Float(3.14)
+            gremlin_value_to_expr(&GremlinValue::Float(2.5)),
+            Expr::Float(2.5)
         );
     }
 

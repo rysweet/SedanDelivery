@@ -12,4 +12,4 @@ mod helpers;
 mod indices;
 mod labels;
 
-pub(crate) use helpers::{for_each_set_page_locked, smembers_threshold};
+pub(crate) use helpers::{for_each_set_page_locked, smembers_or_scan, smembers_threshold};

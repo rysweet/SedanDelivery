@@ -375,8 +375,9 @@ can automate this and post PR comments when regressions exceed 10%.
   `-- --sample-size 200` for higher confidence.
 - **Change < -5%**: improvement — note in PR description.
 - For `loadtest mixed`, compare `total_ops_per_sec`, `reads_per_sec`, and
-  `writes_per_sec` together. A flat total with rising write latency usually
-  means the graph write lock, not the routing policy, is the limiter.
+  `writes_per_sec` together. A flat total with rising write latency and a
+  rising `redis_write_commit_conflicts_total` usually means writers are taking
+  turns on the same entities, not that the routing policy is the limiter.
 - Use `--concurrency 8` for stable topology comparisons. Higher mixed-workload
   concurrency mostly measures lock contention and can produce standalone write
   conflicts even when the system is behaving correctly.

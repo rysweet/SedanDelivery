@@ -7,18 +7,65 @@ use cypher_core::serde_value::props_to_json;
 use cypher_core::storage::NodeId;
 use cypher_core::types::Value;
 
-use crate::keys::{key_node, key_node_write_lock};
-use crate::lock::WRITE_LOCK_TTL_MS;
+use crate::keys::key_node;
 use crate::validation::validate_property_key;
+use crate::writes::commit::{commit_with_retry, Commit, Plan};
 use crate::RedisGraphStore;
 
 use super::validate_property_keys;
 
 impl RedisGraphStore {
+    /// Rewrites the properties of node `id` as `update` makes them from the
+    /// current ones, in one guarded commit: the old index entries go, the
+    /// new properties and their index entries come. The commit holds only
+    /// while the node's labels and properties are still as read, so a
+    /// concurrent update is never overwritten; it is read again instead.
+    fn update_node_properties<F>(
+        &self,
+        graph: &str,
+        id: NodeId,
+        update: F,
+    ) -> Result<(), StorageError>
+    where
+        F: Fn(IndexMap<String, Value>) -> IndexMap<String, Value>,
+    {
+        let mut conn = self.conn()?;
+        self.require_graph_on(conn.as_mut(), graph)?;
+        let node_key = self.kp(key_node(graph, id.0));
+        commit_with_retry(&mut conn, |conn| {
+            let stored = self
+                .read_node_stored(conn.as_mut(), graph, id.0)?
+                .ok_or(StorageError::NodeNotFound { id: id.0 })?;
+            let mut commit = Commit::new();
+            let indexes = self.guard_entity_write(conn.as_mut(), graph, &mut commit, true)?;
+            stored.guard(&mut commit, &node_key);
+            let node = &stored.node;
+            let updated = update(node.properties.clone());
+            let props_json = props_to_json(&updated)?;
+            self.index_changes(
+                &mut commit,
+                graph,
+                &indexes,
+                id.0,
+                &node.labels,
+                &node.properties,
+                false,
+            );
+            commit.hset(&node_key, &[("props", props_json.as_str())]);
+            self.index_changes(
+                &mut commit,
+                graph,
+                &indexes,
+                id.0,
+                &node.labels,
+                &updated,
+                true,
+            );
+            Ok(Plan::Commit(commit, ()))
+        })
+    }
+
     /// Merge additional properties into an existing node (SET semantics).
-    ///
-    /// Reads the current node, deindexes old property values, merges new
-    /// properties on top, writes the merged set back, and reindexes.
     pub(crate) fn set_node_properties_impl(
         &self,
         graph: &str,
@@ -26,34 +73,10 @@ impl RedisGraphStore {
         properties: IndexMap<String, Value>,
     ) -> Result<(), StorageError> {
         validate_property_keys(&properties)?;
-        self.with_write_lock(
-            graph,
-            self.kp(key_node_write_lock(graph, id.0)),
-            WRITE_LOCK_TTL_MS,
-            3,
-            50,
-            |conn| {
-                self.require_graph_on(conn.as_mut(), graph)?;
-                let node = self
-                    .read_node(conn.as_mut(), graph, id.0)?
-                    .ok_or(StorageError::NodeNotFound { id: id.0 })?;
-                // Deindex old property values before merging.
-                self.deindex_node_properties(conn, graph, id.0, &node.labels, &node.properties)?;
-                conn.renew_lock()?;
-                let mut merged = node.properties;
-                merged.extend(properties);
-                let props_json = props_to_json(&merged)?;
-                redis::cmd("HSET")
-                    .arg(self.kp(key_node(graph, id.0)))
-                    .arg("props")
-                    .arg(&props_json)
-                    .query::<()>(conn.as_mut())
-                    .map_err(crate::backend_storage_error)?;
-                // Reindex with new values.
-                self.index_node_properties(conn, graph, id.0, &node.labels, &merged)?;
-                Ok(())
-            },
-        )
+        self.update_node_properties(graph, id, |mut merged| {
+            merged.extend(properties.clone());
+            merged
+        })
     }
 
     /// Replace all properties on an existing node (REPLACE semantics).
@@ -67,38 +90,10 @@ impl RedisGraphStore {
         properties: IndexMap<String, Value>,
     ) -> Result<(), StorageError> {
         validate_property_keys(&properties)?;
-        self.with_write_lock(
-            graph,
-            self.kp(key_node_write_lock(graph, id.0)),
-            WRITE_LOCK_TTL_MS,
-            3,
-            50,
-            |conn| {
-                self.require_graph_on(conn.as_mut(), graph)?;
-                let node = self
-                    .read_node(conn.as_mut(), graph, id.0)?
-                    .ok_or(StorageError::NodeNotFound { id: id.0 })?;
-                // Deindex old values.
-                self.deindex_node_properties(conn, graph, id.0, &node.labels, &node.properties)?;
-                conn.renew_lock()?;
-                let props_json = props_to_json(&properties)?;
-                redis::cmd("HSET")
-                    .arg(self.kp(key_node(graph, id.0)))
-                    .arg("props")
-                    .arg(&props_json)
-                    .query::<()>(conn.as_mut())
-                    .map_err(crate::backend_storage_error)?;
-                // Index new values.
-                self.index_node_properties(conn, graph, id.0, &node.labels, &properties)?;
-                Ok(())
-            },
-        )
+        self.update_node_properties(graph, id, |_| properties.clone())
     }
 
     /// Remove a single property key from a node.
-    ///
-    /// Deindexes all current properties, removes the specified key, writes
-    /// the remaining properties back, and reindexes.
     pub(crate) fn remove_node_property_impl(
         &self,
         graph: &str,
@@ -106,33 +101,9 @@ impl RedisGraphStore {
         key: &str,
     ) -> Result<(), StorageError> {
         validate_property_key(key)?;
-        self.with_write_lock(
-            graph,
-            self.kp(key_node_write_lock(graph, id.0)),
-            WRITE_LOCK_TTL_MS,
-            3,
-            50,
-            |conn| {
-                self.require_graph_on(conn.as_mut(), graph)?;
-                let node = self
-                    .read_node(conn.as_mut(), graph, id.0)?
-                    .ok_or(StorageError::NodeNotFound { id: id.0 })?;
-                // Deindex old values before removal.
-                self.deindex_node_properties(conn, graph, id.0, &node.labels, &node.properties)?;
-                conn.renew_lock()?;
-                let mut props = node.properties;
-                props.shift_remove(key);
-                let props_json = props_to_json(&props)?;
-                redis::cmd("HSET")
-                    .arg(self.kp(key_node(graph, id.0)))
-                    .arg("props")
-                    .arg(&props_json)
-                    .query::<()>(conn.as_mut())
-                    .map_err(crate::backend_storage_error)?;
-                // Reindex with remaining values.
-                self.index_node_properties(conn, graph, id.0, &node.labels, &props)?;
-                Ok(())
-            },
-        )
+        self.update_node_properties(graph, id, |mut props| {
+            props.shift_remove(key);
+            props
+        })
     }
 }

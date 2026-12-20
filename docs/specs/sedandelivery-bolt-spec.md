@@ -2431,19 +2431,18 @@ clients of SedanDelivery. It is the Bolt-side projection of the canonical
 
 ### Per-Graph Serializability
 
-For any one named graph (selected via the Bolt session `database` field), all
-write transactions are serializable. The mechanism is the per-graph write lock
-at `G:{g}:write_lock`, paired with a monotonic fence counter at
-`G:{g}:write_lock_fence`. The Bolt server holds the lock for the duration of
-each `RUN` that mutates state, renews it every `lock_ttl / 3`, and validates
-both the lease token and fence on every renew and inside every Lua hot-write
-script.
+For any one named graph (selected via the Bolt session `database` field),
+writes are serializable one storage operation at a time. Node and edge writes
+take no lock: each is one guarded commit, a slot-local Lua script that applies
+the write's changes only if the state they were computed from is unchanged,
+and otherwise has the write computed again from fresh reads. Graph-level
+operations (`CREATE GRAPH`, `DELETE GRAPH`, `CREATE INDEX`, `DROP INDEX`) take
+the per-graph write lock at `G:{g}:write_lock` among themselves.
 
-A writer that loses its lease — typically because it stalled past TTL and a
-competing writer acquired — is fenced out at the next checkpoint and its `RUN`
-fails with `Neo.TransientError.Transaction.LockClientStopped`. The standard
-Neo4j driver retry policy applies; the failed transaction is safe to retry on
-the same session.
+Concurrent `RUN`s on one graph do not wait for each other and are not refused
+because another writer was busy. A write whose guards keep failing for 30 s
+fails with `TransactionConflict`; the standard Neo4j driver retry policy
+applies.
 
 ### No Cross-Graph Transactions
 
