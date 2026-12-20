@@ -304,16 +304,15 @@ try:
             ).single(strict=True)["c"]
             if count != 1:
                 raise SystemExit(f"expected one created MetricProbe node, got {count}")
-    elif mode == "expect_write_failure":
-        node_name = os.environ["NODE_NAME"]
+    elif mode == "expect_index_failure":
         exit_code = int(os.environ["FAIL_EXIT_CODE"])
         try:
             with driver.session(database=graph) as session:
-                session.run("CREATE (:MetricProbe {name: $name})", name=node_name).consume()
+                session.run("CREATE INDEX FOR (n:MetricProbe) ON (n.kind)").consume()
         except Exception as exc:  # noqa: BLE001 - external validator wants any failure
             print(f"EXPECTED_FAILURE: {exc}")
             raise SystemExit(exit_code)
-        raise SystemExit("write unexpectedly succeeded")
+        raise SystemExit("CREATE INDEX unexpectedly succeeded")
     elif mode == "expect_create_graph_failure":
         exit_code = int(os.environ["FAIL_EXIT_CODE"])
         try:
@@ -531,21 +530,23 @@ contention_fail_baseline_wait_count="$(metric_value "redis_write_lock_acquire_wa
 contention_fail_baseline_backend_gauge="$(metric_value "sedandelivery_bolt_backend_errors_total")"
 contention_fail_baseline_backend_acquire="$(metric_value "redis_write_lock_backend_failures_total" '[["stage","acquire"]]')"
 
-log_info "Forcing sustained contention on a write query..."
+# Only graph-level operations (CREATE/DROP INDEX, CREATE/DELETE GRAPH, metadata
+# repair) take the graph write lock; node and edge writes commit without it.
+log_info "Forcing sustained contention on CREATE INDEX..."
 redis-cli -p "$REDIS_PORT" SET "$LOCK_KEY" "$LOCK_TOKEN" NX PX 5000 >/dev/null
 set +e
 BOLT_URL="$BOLT_URL" BOLT_PASSWORD="$BOLT_PASSWORD" GRAPH="$GRAPH" \
-    NODE_NAME="contention-timeout-node" FAIL_EXIT_CODE="17" \
-    run_bolt_python expect_write_failure >"$CONTENTION_FAIL_LOG" 2>&1
+    FAIL_EXIT_CODE="17" \
+    run_bolt_python expect_index_failure >"$CONTENTION_FAIL_LOG" 2>&1
 status=$?
 set -e
 if [ "$status" -eq 0 ]; then
-    log_fail "Expected contention timeout write to fail, but it succeeded"
+    log_fail "Expected CREATE INDEX under sustained contention to fail, but it succeeded"
     show_logs_on_error "$LINENO"
     exit 1
 fi
 if [ "$status" -ne 17 ]; then
-    log_fail "Expected contention timeout write to exit 17, got $status"
+    log_fail "Expected CREATE INDEX under sustained contention to exit 17, got $status"
     cat "$CONTENTION_FAIL_LOG" >&2
     show_logs_on_error "$LINENO"
     exit 1

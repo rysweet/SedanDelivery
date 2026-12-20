@@ -874,75 +874,15 @@ fn ci10_pipeline_keys_all_share_graph_hash_tag() {
 }
 
 #[test]
-fn ci11_graph_mutators_use_write_lock() {
+fn ci11_graph_operations_take_the_write_lock_and_entity_writes_do_not() {
+    // Graph-level operations still serialise among themselves on the graph
+    // write lock.
     for (name, source, signature) in [
         (
             "create_graph_impl",
             GRAPHS_SRC,
             "pub(crate) fn create_graph_impl",
         ),
-        (
-            "create_node_impl",
-            NODES_SRC,
-            "pub(crate) fn create_node_impl",
-        ),
-        (
-            "set_node_properties_impl",
-            NODES_SRC,
-            "pub(crate) fn set_node_properties_impl",
-        ),
-        (
-            "replace_node_properties_impl",
-            NODES_SRC,
-            "pub(crate) fn replace_node_properties_impl",
-        ),
-        (
-            "remove_node_property_impl",
-            NODES_SRC,
-            "pub(crate) fn remove_node_property_impl",
-        ),
-        (
-            "add_node_labels_impl",
-            NODES_SRC,
-            "pub(crate) fn add_node_labels_impl",
-        ),
-        (
-            "remove_node_labels_impl",
-            NODES_SRC,
-            "pub(crate) fn remove_node_labels_impl",
-        ),
-        (
-            "delete_node_impl",
-            NODES_SRC,
-            "pub(crate) fn delete_node_impl",
-        ),
-        ("batch_create_nodes", NODES_SRC, "pub fn batch_create_nodes"),
-        (
-            "create_edge_impl",
-            EDGES_SRC,
-            "pub(crate) fn create_edge_impl",
-        ),
-        (
-            "set_edge_properties_impl",
-            EDGES_SRC,
-            "pub(crate) fn set_edge_properties_impl",
-        ),
-        (
-            "replace_edge_properties_impl",
-            EDGES_SRC,
-            "pub(crate) fn replace_edge_properties_impl",
-        ),
-        (
-            "remove_edge_property_impl",
-            EDGES_SRC,
-            "pub(crate) fn remove_edge_property_impl",
-        ),
-        (
-            "delete_edge_impl",
-            EDGES_SRC,
-            "pub(crate) fn delete_edge_impl",
-        ),
-        ("batch_create_edges", EDGES_SRC, "pub fn batch_create_edges"),
         (
             "create_index_impl",
             INDEXING_SRC,
@@ -961,101 +901,18 @@ fn ci11_graph_mutators_use_write_lock() {
     ] {
         let body = function_block(source, signature);
         assert!(
-            body.contains("with_graph_write_lock(")
-                || body.contains("with_write_lock(")
-                || body.contains("key_graph_lock("),
-            "{name} must participate in the write lock discipline"
+            body.contains("with_graph_write_lock(") || body.contains("with_write_lock("),
+            "{name} must take the graph write lock"
         );
     }
-}
-
-#[test]
-fn ci11b_hot_mutators_request_scoped_write_markers() {
-    for (name, source, signature, scoped_key) in [
-        (
-            "set_node_properties_impl",
-            NODES_SRC,
-            "pub(crate) fn set_node_properties_impl",
-            "key_node_write_lock(",
-        ),
-        (
-            "replace_node_properties_impl",
-            NODES_SRC,
-            "pub(crate) fn replace_node_properties_impl",
-            "key_node_write_lock(",
-        ),
-        (
-            "remove_node_property_impl",
-            NODES_SRC,
-            "pub(crate) fn remove_node_property_impl",
-            "key_node_write_lock(",
-        ),
-        (
-            "add_node_labels_impl",
-            NODES_SRC,
-            "pub(crate) fn add_node_labels_impl",
-            "key_node_write_lock(",
-        ),
-        (
-            "remove_node_labels_impl",
-            NODES_SRC,
-            "pub(crate) fn remove_node_labels_impl",
-            "key_node_write_lock(",
-        ),
-        (
-            "create_edge_impl",
-            EDGES_SRC,
-            "pub(crate) fn create_edge_impl",
-            "key_edge_write_lock(",
-        ),
-        (
-            "set_edge_properties_impl",
-            EDGES_SRC,
-            "pub(crate) fn set_edge_properties_impl",
-            "key_edge_id_write_lock(",
-        ),
-        (
-            "replace_edge_properties_impl",
-            EDGES_SRC,
-            "pub(crate) fn replace_edge_properties_impl",
-            "key_edge_id_write_lock(",
-        ),
-        (
-            "remove_edge_property_impl",
-            EDGES_SRC,
-            "pub(crate) fn remove_edge_property_impl",
-            "key_edge_id_write_lock(",
-        ),
-        (
-            "delete_edge_impl",
-            EDGES_SRC,
-            "pub(crate) fn delete_edge_impl",
-            "key_edge_id_write_lock(",
-        ),
-        (
-            "batch_create_nodes",
-            NODES_SRC,
-            "pub fn batch_create_nodes",
-            "key_batch_node_write_lock(",
-        ),
-        (
-            "batch_create_edges",
-            EDGES_SRC,
-            "pub fn batch_create_edges",
-            "key_batch_edge_write_lock(",
-        ),
-    ] {
-        let body = function_block(source, signature);
-        assert!(
-            body.contains(scoped_key),
-            "{name} should carry a dedicated scoped write-lock key for same-graph coordination"
-        );
-    }
-}
-
-#[test]
-fn ci12_locked_graph_mutators_validate_existence_on_locked_connection() {
+    // Entity writes commit as one guarded step and take no lock at all, so
+    // writers on one graph neither wait for each other nor are refused.
     for (name, source, signature) in [
+        (
+            "create_node_impl",
+            NODES_SRC,
+            "pub(crate) fn create_node_impl",
+        ),
         (
             "set_node_properties_impl",
             NODES_SRC,
@@ -1086,13 +943,12 @@ fn ci12_locked_graph_mutators_validate_existence_on_locked_connection() {
             NODES_SRC,
             "pub(crate) fn delete_node_impl",
         ),
-        (
-            "create_node_impl",
-            NODES_SRC,
-            "pub(crate) fn create_node_impl",
-        ),
         ("batch_create_nodes", NODES_SRC, "pub fn batch_create_nodes"),
-        ("create_edge_locked", EDGES_SRC, "fn create_edge_locked"),
+        (
+            "create_edge_impl",
+            EDGES_SRC,
+            "pub(crate) fn create_edge_impl",
+        ),
         (
             "set_edge_properties_impl",
             EDGES_SRC,
@@ -1114,6 +970,126 @@ fn ci12_locked_graph_mutators_validate_existence_on_locked_connection() {
             "pub(crate) fn delete_edge_impl",
         ),
         ("batch_create_edges", EDGES_SRC, "pub fn batch_create_edges"),
+    ] {
+        let body = function_block(source, signature);
+        assert!(
+            !body.contains("with_graph_write_lock(")
+                && !body.contains("with_write_lock(")
+                && !body.contains("key_graph_lock("),
+            "{name} must not take the graph write lock"
+        );
+        assert!(
+            body.contains("commit_with_retry(")
+                || body.contains("self.update_node_properties(")
+                || body.contains("self.update_edge_properties(")
+                || body.contains("self.create_edge_impl("),
+            "{name} must write through a guarded commit"
+        );
+    }
+}
+
+#[test]
+fn ci11b_entity_writes_refuse_to_commit_into_a_graph_being_deleted() {
+    // Every guarded commit carries the graph-level guards: the graph is not
+    // being deleted (and, for node writes, the property indexes are the ones
+    // read), so a write racing delete_graph or create_index is recomputed.
+    for (name, source, signature) in [
+        (
+            "create_node_impl",
+            NODES_SRC,
+            "pub(crate) fn create_node_impl",
+        ),
+        (
+            "add_node_labels_impl",
+            NODES_SRC,
+            "pub(crate) fn add_node_labels_impl",
+        ),
+        (
+            "remove_node_labels_impl",
+            NODES_SRC,
+            "pub(crate) fn remove_node_labels_impl",
+        ),
+        (
+            "delete_node_impl",
+            NODES_SRC,
+            "pub(crate) fn delete_node_impl",
+        ),
+        ("batch_create_nodes", NODES_SRC, "pub fn batch_create_nodes"),
+        (
+            "create_edge_impl",
+            EDGES_SRC,
+            "pub(crate) fn create_edge_impl",
+        ),
+        (
+            "delete_edge_impl",
+            EDGES_SRC,
+            "pub(crate) fn delete_edge_impl",
+        ),
+        ("batch_create_edges", EDGES_SRC, "pub fn batch_create_edges"),
+        (
+            "update_node_properties",
+            NODES_SRC,
+            "fn update_node_properties",
+        ),
+        (
+            "update_edge_properties",
+            EDGES_SRC,
+            "fn update_edge_properties",
+        ),
+    ] {
+        let body = function_block(source, signature);
+        assert!(
+            body.contains("guard_entity_write("),
+            "{name} must add the graph-level guards to its commit"
+        );
+    }
+}
+
+#[test]
+fn ci12_graph_mutators_validate_existence_on_their_primary_connection() {
+    for (name, source, signature) in [
+        (
+            "create_node_impl",
+            NODES_SRC,
+            "pub(crate) fn create_node_impl",
+        ),
+        (
+            "add_node_labels_impl",
+            NODES_SRC,
+            "pub(crate) fn add_node_labels_impl",
+        ),
+        (
+            "remove_node_labels_impl",
+            NODES_SRC,
+            "pub(crate) fn remove_node_labels_impl",
+        ),
+        (
+            "delete_node_impl",
+            NODES_SRC,
+            "pub(crate) fn delete_node_impl",
+        ),
+        ("batch_create_nodes", NODES_SRC, "pub fn batch_create_nodes"),
+        (
+            "create_edge_impl",
+            EDGES_SRC,
+            "pub(crate) fn create_edge_impl",
+        ),
+        (
+            "delete_edge_impl",
+            EDGES_SRC,
+            "pub(crate) fn delete_edge_impl",
+        ),
+        ("batch_create_edges", EDGES_SRC, "pub fn batch_create_edges"),
+        (
+            "update_node_properties",
+            NODES_SRC,
+            "fn update_node_properties",
+        ),
+        (
+            "update_edge_properties",
+            EDGES_SRC,
+            "fn update_edge_properties",
+        ),
         (
             "create_index_impl",
             INDEXING_SRC,
@@ -1133,7 +1109,7 @@ fn ci12_locked_graph_mutators_validate_existence_on_locked_connection() {
         let body = function_block(source, signature);
         assert!(
             body.contains("require_graph_on(conn.as_mut(),"),
-            "{name} must validate graph existence on its already-locked primary connection"
+            "{name} must validate graph existence on its primary connection"
         );
         assert!(
             !body.contains("self.require_graph("),
@@ -1230,295 +1206,6 @@ fn ci13_create_graph_participates_in_same_graph_write_lock() {
             .graph_exists(&graph)
             .expect("graph_exists should succeed after the lock is released"),
         "graph registry entry should be restored after create_graph completes"
-    );
-
-    store
-        .delete_graph(&graph)
-        .expect("delete_graph should clean up the recreated graph");
-}
-
-#[test]
-#[ignore = "requires a running Redis at REDIS_URL"]
-fn ci13b_scoped_mutators_remain_serialized_by_graph_write_lock() {
-    let store = standalone_store();
-    let graph = unique_graph("scoped-write-lock");
-    let url = standalone_redis_url();
-    let prefix = std::env::var("GQL_REDIS_KEY_PREFIX").unwrap_or_default();
-    let client = Client::open(url.as_str()).expect("redis client should initialize");
-    let mut conn = client
-        .get_connection()
-        .expect("redis connection should initialize");
-    let lock_key = format!("{prefix}G:{{{graph}}}:write_lock");
-
-    store.create_graph(&graph).expect("graph should be created");
-    let node_id = store
-        .create_node(
-            &graph,
-            vec!["Person".to_string()],
-            props(&[("name", Value::Str("Alice".into()))]),
-        )
-        .expect("seed node should be created");
-
-    let lock_result: Option<String> = redis::cmd("SET")
-        .arg(&lock_key)
-        .arg("test-token")
-        .arg("NX")
-        .arg("PX")
-        .arg(5_000)
-        .query(&mut conn)
-        .expect("manual lock should be set");
-    assert_eq!(lock_result.as_deref(), Some("OK"));
-
-    let (tx, rx) = mpsc::channel();
-    let graph_for_thread = graph.clone();
-    std::thread::spawn(move || {
-        let result = standalone_store().set_node_properties(
-            &graph_for_thread,
-            node_id,
-            props(&[("role", Value::Str("admin".into()))]),
-        );
-        tx.send(result)
-            .expect("set_node_properties result should be sent to the test thread");
-    });
-
-    std::thread::sleep(Duration::from_millis(150));
-    let pending_result = match rx.recv_timeout(Duration::from_millis(150)) {
-        Ok(result) => {
-            assert!(
-                result.is_err(),
-                "scoped mutators still serialize through the same-graph write lock"
-            );
-            Some(result)
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => None,
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            panic!("set_node_properties worker disconnected before reporting a result")
-        }
-    };
-
-    redis::cmd("DEL")
-        .arg(&lock_key)
-        .query::<()>(&mut conn)
-        .expect("manual lock should be released");
-
-    match pending_result {
-        Some(_) => store
-            .set_node_properties(
-                &graph,
-                node_id,
-                props(&[("role", Value::Str("admin".into()))]),
-            )
-            .expect("set_node_properties should succeed once the graph lock is released"),
-        None => rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("set_node_properties should complete after the lock is released")
-            .expect("set_node_properties should succeed after the lock is released"),
-    }
-
-    store
-        .delete_graph(&graph)
-        .expect("delete_graph should clean up the graph");
-}
-
-#[test]
-#[ignore = "requires a running Redis at REDIS_URL"]
-fn ci13c_batch_create_nodes_waits_out_same_graph_write_lock() {
-    let _guard = metrics_guard();
-    let handle = metrics_handle();
-    let store = standalone_store();
-    let graph = unique_graph("batch-create-nodes-lock");
-    let prefix = std::env::var("GQL_REDIS_KEY_PREFIX").unwrap_or_default();
-    let client =
-        Client::open(standalone_redis_url().as_str()).expect("redis client should initialize");
-    let mut conn = client
-        .get_connection()
-        .expect("redis connection should initialize");
-    let lock_key = format!("{prefix}G:{{{graph}}}:write_lock");
-
-    store.create_graph(&graph).expect("graph should be created");
-
-    let lock_result: Option<String> = redis::cmd("SET")
-        .arg(&lock_key)
-        .arg("test-token")
-        .arg("NX")
-        .arg("PX")
-        .arg(5_000)
-        .query(&mut conn)
-        .expect("manual lock should be set");
-    assert_eq!(lock_result.as_deref(), Some("OK"));
-    let before_acquire_attempts =
-        metric_value(handle, "redis_write_lock_acquire_attempts_total", &[]);
-
-    let (started_tx, started_rx) = mpsc::channel();
-    let (tx, rx) = mpsc::channel();
-    let store_for_thread = store.clone();
-    let graph_for_thread = graph.clone();
-    std::thread::spawn(move || {
-        started_tx
-            .send(())
-            .expect("batch_create_nodes worker should signal readiness");
-        let result = store_for_thread.batch_create_nodes(
-            &graph_for_thread,
-            vec![
-                (
-                    vec!["Person".to_string()],
-                    props(&[("name", Value::Str("Alice".into()))]),
-                ),
-                (
-                    vec!["Person".to_string()],
-                    props(&[("name", Value::Str("Bob".into()))]),
-                ),
-            ],
-        );
-        tx.send(result)
-            .expect("batch_create_nodes result should be sent to the test thread");
-    });
-
-    started_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("batch_create_nodes worker should start before lock release");
-    wait_for_metric_at_least(
-        handle,
-        "redis_write_lock_acquire_attempts_total",
-        &[],
-        before_acquire_attempts + 1.0,
-    );
-    std::thread::sleep(Duration::from_millis(250));
-    match rx.recv_timeout(Duration::from_millis(150)) {
-        Err(mpsc::RecvTimeoutError::Timeout) => {}
-        Ok(result) => panic!(
-            "batch_create_nodes must wait for the same-graph write lock instead of finishing early: {result:?}"
-        ),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            panic!("batch_create_nodes worker disconnected before reporting a result")
-        }
-    }
-
-    redis::cmd("DEL")
-        .arg(&lock_key)
-        .query::<()>(&mut conn)
-        .expect("manual lock should be released");
-
-    let ids = rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("batch_create_nodes should complete after the lock is released")
-        .expect("batch_create_nodes should succeed after the lock is released");
-    assert_eq!(
-        ids.len(),
-        2,
-        "batch_create_nodes should return both allocated IDs"
-    );
-
-    store
-        .delete_graph(&graph)
-        .expect("delete_graph should clean up the recreated graph");
-}
-
-#[test]
-#[ignore = "requires a running Redis at REDIS_URL"]
-fn ci13d_batch_create_edges_waits_out_same_graph_write_lock() {
-    let _guard = metrics_guard();
-    let handle = metrics_handle();
-    let store = standalone_store();
-    let graph = unique_graph("batch-create-edges-lock");
-    let prefix = std::env::var("GQL_REDIS_KEY_PREFIX").unwrap_or_default();
-    let client =
-        Client::open(standalone_redis_url().as_str()).expect("redis client should initialize");
-    let mut conn = client
-        .get_connection()
-        .expect("redis connection should initialize");
-    let lock_key = format!("{prefix}G:{{{graph}}}:write_lock");
-
-    store.create_graph(&graph).expect("graph should be created");
-    let alice = store
-        .create_node(
-            &graph,
-            vec!["Person".to_string()],
-            props(&[("name", Value::Str("Alice".into()))]),
-        )
-        .expect("Alice seed node should be created");
-    let bob = store
-        .create_node(
-            &graph,
-            vec!["Person".to_string()],
-            props(&[("name", Value::Str("Bob".into()))]),
-        )
-        .expect("Bob seed node should be created");
-
-    let lock_result: Option<String> = redis::cmd("SET")
-        .arg(&lock_key)
-        .arg("test-token")
-        .arg("NX")
-        .arg("PX")
-        .arg(5_000)
-        .query(&mut conn)
-        .expect("manual lock should be set");
-    assert_eq!(lock_result.as_deref(), Some("OK"));
-    let before_acquire_attempts =
-        metric_value(handle, "redis_write_lock_acquire_attempts_total", &[]);
-
-    let (started_tx, started_rx) = mpsc::channel();
-    let (tx, rx) = mpsc::channel();
-    let store_for_thread = store.clone();
-    let graph_for_thread = graph.clone();
-    std::thread::spawn(move || {
-        started_tx
-            .send(())
-            .expect("batch_create_edges worker should signal readiness");
-        let result = store_for_thread.batch_create_edges(
-            &graph_for_thread,
-            vec![
-                (
-                    alice,
-                    bob,
-                    "KNOWS".to_string(),
-                    props(&[("since", Value::Int(2024))]),
-                ),
-                (
-                    bob,
-                    alice,
-                    "KNOWS".to_string(),
-                    props(&[("since", Value::Int(2025))]),
-                ),
-            ],
-        );
-        tx.send(result)
-            .expect("batch_create_edges result should be sent to the test thread");
-    });
-
-    started_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("batch_create_edges worker should start before lock release");
-    wait_for_metric_at_least(
-        handle,
-        "redis_write_lock_acquire_attempts_total",
-        &[],
-        before_acquire_attempts + 1.0,
-    );
-    std::thread::sleep(Duration::from_millis(250));
-    match rx.recv_timeout(Duration::from_millis(150)) {
-        Err(mpsc::RecvTimeoutError::Timeout) => {}
-        Ok(result) => panic!(
-            "batch_create_edges must wait for the same-graph write lock instead of finishing early: {result:?}"
-        ),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            panic!("batch_create_edges worker disconnected before reporting a result")
-        }
-    }
-
-    redis::cmd("DEL")
-        .arg(&lock_key)
-        .query::<()>(&mut conn)
-        .expect("manual lock should be released");
-
-    let ids = rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("batch_create_edges should complete after the lock is released")
-        .expect("batch_create_edges should succeed after the lock is released");
-    assert_eq!(
-        ids.len(),
-        2,
-        "batch_create_edges should return both allocated IDs"
     );
 
     store
@@ -1637,7 +1324,7 @@ fn ci15b_batch_node_reads_use_cluster_safe_pipeline_wrapper() {
 
     let edge_body = function_block(EDGES_SRC, "pub fn batch_create_edges");
     assert!(
-        edge_body.contains("self.read_nodes_batch(conn, graph, chunk)?"),
+        edge_body.contains("self.read_nodes_batch(&mut conn, graph, chunk)?"),
         "batch_create_edges must validate endpoint existence through the shared locked batch-read helper"
     );
 }
@@ -1751,8 +1438,8 @@ fn ci15h_batch_create_nodes_handles_mixed_injected_and_auto_ids() {
         "batch_create_nodes must identify entries with injected IDs"
     );
     assert!(
-        node_body.contains("INCRBY"),
-        "batch_create_nodes must use INCRBY to reserve a contiguous range of auto-assigned IDs"
+        node_body.contains("self.allocate_ids(&mut conn, graph, &self.kp(key_node_seq(graph)), count)"),
+        "batch_create_nodes must reserve a contiguous range of auto-assigned IDs with one guarded INCRBY (allocate_ids)"
     );
 }
 
@@ -1778,70 +1465,29 @@ fn ci26_replica_graph_misses_retry_on_primary() {
 }
 
 #[test]
-fn ci16_create_pipelines_register_manifests_before_primary_hash_write() {
-    // Single-node and single-edge create paths now run their entire write
-    // (manifest registrations + primary hash) inside one slot-local Lua
-    // script (F2 in the cluster consistency hardening package, issue #1769).
-    // The script body itself enforces the manifest-before-hash ordering
-    // *atomically* — there is no longer a partial-write window for the
-    // singleton paths, which is a strictly stronger guarantee than the
-    // pipeline-ordering check this test originally asserted.
-    //
-    // Verify: (a) create_node_impl / create_edge_locked invoke the Lua
-    // helpers, and (b) the Lua scripts themselves register manifests
-    // before HSET'ing the primary hash. Bulk batch_create_* paths still
-    // use the legacy pipeline contract.
-    let lua_src = std::fs::read_to_string("src/writes/lua_atomic.rs")
-        .expect("read sd2-redis-store/src/writes/lua_atomic.rs");
-    let create_node_body = function_block(NODES_SRC, "pub(crate) fn create_node_impl");
-    assert!(
-        create_node_body.contains("node_create_script()"),
-        "create_node_impl must execute the F2 Lua-atomic node-create script"
-    );
-    let create_edge_body = function_block(EDGES_SRC, "fn create_edge_locked");
-    assert!(
-        create_edge_body.contains("edge_create_script()"),
-        "create_edge_locked must execute the F2 Lua-atomic edge-create script"
-    );
-
-    for (script_name, manifest_calls) in [
-        (
-            "NODE_CREATE_SCRIPT",
-            &[
-                r#"redis.call("SADD", KEYS[4]"#,
-                r#"redis.call("SADD", KEYS[5]"#,
-            ][..],
-        ),
-        (
-            "EDGE_CREATE_SCRIPT",
-            &[
-                r#"redis.call("SADD", KEYS[4]"#,
-                r#"redis.call("SADD", KEYS[5]"#,
-            ][..],
-        ),
-    ] {
-        let script_block = lua_atomic_script_body(&lua_src, script_name);
-        let hset_pos = script_block
-            .find(r#""HSET""#)
-            .unwrap_or_else(|| panic!("{script_name} must HSET the primary hash"));
-        for call in manifest_calls {
-            let pos = script_block
-                .find(call)
-                .unwrap_or_else(|| panic!("{script_name} must include manifest call '{call}'"));
-            assert!(
-                pos < hset_pos,
-                "{script_name}: manifest call '{call}' must precede HSET so a Lua-script crash leaves no orphan hash"
-            );
-        }
-    }
-
-    // Bulk paths still pipeline -- keep the legacy ordering check.
+fn ci16_create_commits_register_manifests_before_primary_hash_write() {
+    // Every create is one guarded commit (`writes::commit`), applied
+    // atomically, and its changes are applied in the order they are added:
+    // the manifest sets come before the primary hash, as delete_graph
+    // expects.
     for (name, source, signature, manifest_markers) in [
+        (
+            "create_node_impl",
+            NODES_SRC,
+            "pub(crate) fn create_node_impl",
+            &["key_label_names(graph)", "key_nodes_set(graph)"][..],
+        ),
         (
             "batch_create_nodes",
             NODES_SRC,
             "pub fn batch_create_nodes",
             &["key_label_names(graph)", "key_nodes_set(graph)"][..],
+        ),
+        (
+            "create_edge_impl",
+            EDGES_SRC,
+            "pub(crate) fn create_edge_impl",
+            &["key_reltype_names(graph)", "key_edges_set(graph)"][..],
         ),
         (
             "batch_create_edges",
@@ -1851,34 +1497,23 @@ fn ci16_create_pipelines_register_manifests_before_primary_hash_write() {
         ),
     ] {
         let body = function_block(source, signature);
+        assert!(
+            body.contains("commit_with_retry("),
+            "{name} must write through a guarded commit"
+        );
         let hset_pos = body
-            .find(".cmd(\"HSET\")")
-            .unwrap_or_else(|| panic!("{name} must issue HSET in its write pipeline"));
+            .find("commit.hset(")
+            .unwrap_or_else(|| panic!("{name} must write the primary hash in its commit"));
         for marker in manifest_markers {
             let marker_pos = body.find(marker).unwrap_or_else(|| {
                 panic!("{name} must register manifest key {marker} before writing the primary hash")
             });
             assert!(
                 marker_pos < hset_pos,
-                "{name} must register {marker} before HSET so delete_graph can recover from non-atomic partial writes"
+                "{name} must register {marker} before the primary hash"
             );
         }
     }
-}
-
-/// Extract the body of one `pub(crate) const NAME: &str = r#"..."#;` literal
-/// from `lua_atomic.rs`. Used by `ci16` to inspect the Lua-script bodies
-/// for manifest-before-hash ordering.
-fn lua_atomic_script_body<'a>(src: &'a str, const_name: &str) -> &'a str {
-    let needle = format!("const {const_name}: &str = r#\"");
-    let start = src
-        .find(&needle)
-        .unwrap_or_else(|| panic!("{const_name} not found in lua_atomic.rs"))
-        + needle.len();
-    let end = src[start..]
-        .find("\"#")
-        .unwrap_or_else(|| panic!("{const_name} closing delimiter not found"));
-    &src[start..start + end]
 }
 
 #[test]
@@ -2416,6 +2051,42 @@ fn ci17i_create_edge_rejects_injected_existing_id() {
 
 #[test]
 #[ignore = "requires a running Redis at REDIS_URL"]
+fn ci17j_injected_ids_above_two_to_the_53_raise_the_floor_exactly() {
+    // Lua numbers are doubles: 2^53 and 2^53 + 1 compare equal as numbers, so
+    // the sequence floor must be compared exactly or the next automatic ID
+    // repeats an injected one.
+    let store = standalone_store();
+    let graph = unique_graph("injected-node-seq-2-53");
+    let two_to_the_53: i64 = 1 << 53;
+
+    store.create_graph(&graph).expect("graph should be created");
+    for id in [two_to_the_53, two_to_the_53 + 1] {
+        let created = store
+            .create_node(
+                &graph,
+                vec!["Person".to_string()],
+                props(&[("_sd2_id", Value::Int(id))]),
+            )
+            .expect("injected create_node should succeed");
+        assert_eq!(created, cypher_core::storage::NodeId(id as u64));
+    }
+
+    let auto = store
+        .create_node(&graph, vec!["Person".to_string()], props(&[]))
+        .expect("automatic create_node after large injected IDs should succeed");
+    assert_eq!(
+        auto,
+        cypher_core::storage::NodeId(two_to_the_53 as u64 + 2),
+        "node_seq must be raised to the largest injected ID exactly"
+    );
+
+    store
+        .delete_graph(&graph)
+        .expect("delete_graph should clean the graph after injected create_node");
+}
+
+#[test]
+#[ignore = "requires a running Redis at REDIS_URL"]
 fn ci18_delete_graph_retry_state_blocks_name_reuse_until_cleanup() {
     let store = standalone_store();
     let graph = unique_graph("delete-graph-retry");
@@ -2601,57 +2272,21 @@ fn ci21_long_running_write_paths_renew_lock() {
             &["for_each_set_page_locked(", "conn.renew_lock()?"][..],
         ),
         (
-            "index_node_properties",
-            INDEXING_SRC,
-            "pub(crate) fn index_node_properties",
-            &["conn.renew_lock()?"][..],
-        ),
-        (
-            "deindex_node_properties",
-            INDEXING_SRC,
-            "pub(crate) fn deindex_node_properties",
-            &["conn.renew_lock()?"][..],
-        ),
-        (
             "drop_index_impl",
             INDEXING_SRC,
             "pub(crate) fn drop_index_impl",
+            &["self.clear_index_entries(", "conn.renew_lock()?"][..],
+        ),
+        (
+            "clear_index_entries",
+            INDEXING_SRC,
+            "fn clear_index_entries",
             &["for_each_set_page_locked(", "conn.renew_lock()?"][..],
         ),
         (
             "delete_graph_impl",
             GRAPHS_SRC,
             "pub(crate) fn delete_graph_impl",
-            &["conn.renew_lock()?"][..],
-        ),
-        (
-            "delete_node_impl",
-            NODES_SRC,
-            "pub(crate) fn delete_node_impl",
-            &["conn.renew_lock()?"][..],
-        ),
-        (
-            "add_node_labels_impl",
-            NODES_SRC,
-            "pub(crate) fn add_node_labels_impl",
-            &["conn.renew_lock()?"][..],
-        ),
-        (
-            "remove_node_labels_impl",
-            NODES_SRC,
-            "pub(crate) fn remove_node_labels_impl",
-            &["conn.renew_lock()?"][..],
-        ),
-        (
-            "batch_create_nodes",
-            NODES_SRC,
-            "pub fn batch_create_nodes",
-            &["conn.renew_lock()?"][..],
-        ),
-        (
-            "batch_create_edges",
-            EDGES_SRC,
-            "pub fn batch_create_edges",
             &["conn.renew_lock()?"][..],
         ),
     ] {
@@ -2682,155 +2317,67 @@ fn ci22_successful_writes_require_successful_lock_release() {
 }
 
 #[test]
-fn ci23_property_mutators_renew_between_deindex_and_hset() {
-    for (name, signature) in [
+fn ci23_entity_writes_guard_the_state_they_read() {
+    // A read-modify-write commits only while what it read is unchanged; a
+    // concurrent change makes it read again instead of being overwritten.
+    for (name, source, signature, read, guard) in [
         (
-            "set_node_properties_impl",
-            "pub(crate) fn set_node_properties_impl",
+            "update_node_properties",
+            NODES_SRC,
+            "fn update_node_properties",
+            "read_node_stored(",
+            "stored.guard(&mut commit",
         ),
         (
-            "replace_node_properties_impl",
-            "pub(crate) fn replace_node_properties_impl",
+            "add_node_labels_impl",
+            NODES_SRC,
+            "pub(crate) fn add_node_labels_impl",
+            "read_node_stored(",
+            "stored.guard(&mut commit",
         ),
         (
-            "remove_node_property_impl",
-            "pub(crate) fn remove_node_property_impl",
-        ),
-    ] {
-        let body = function_block(NODES_SRC, signature);
-        let deindex_pos = body
-            .find("self.deindex_node_properties(")
-            .unwrap_or_else(|| {
-                panic!("{name} must deindex old property values before rewriting the node hash")
-            });
-        let renew_pos = body.find("conn.renew_lock()?").unwrap_or_else(|| {
-            panic!("{name} must renew the write lock before the post-deindex HSET")
-        });
-        let hset_pos = body
-            .find("redis::cmd(\"HSET\")")
-            .unwrap_or_else(|| panic!("{name} must rewrite the node hash with HSET"));
-        assert!(
-            deindex_pos < renew_pos && renew_pos < hset_pos,
-            "{name} must renew the write lock after deindexing and before rewriting node properties"
-        );
-    }
-}
-
-#[test]
-fn ci24_label_mutators_and_create_node_renew_before_primary_write() {
-    // create_node_impl moved to a single Lua-atomic invocation (F2). Verify
-    // the lock is renewed immediately before the script call; the script
-    // itself is atomic so there is no longer a separate "primary write
-    // pipeline" to bracket.
-    let create_body = function_block(NODES_SRC, "pub(crate) fn create_node_impl");
-    let create_renew_pos = create_body
-        .find("conn.renew_lock()?")
-        .expect("create_node_impl must renew the write lock before invoking the Lua-atomic script");
-    let create_script_pos = create_body
-        .find("run_hot_write_script(node_create_script()")
-        .expect("create_node_impl must execute the F2 Lua-atomic node-create script");
-    assert!(
-        create_renew_pos < create_script_pos,
-        "create_node_impl must renew the write lock before invoking the Lua-atomic script"
-    );
-
-    let add_labels_body = function_block(NODES_SRC, "pub(crate) fn add_node_labels_impl");
-    let add_read_pos = add_labels_body
-        .find("read_node(conn.as_mut(), graph, id.0)?")
-        .expect("add_node_labels_impl must read the current node before rewriting labels");
-    let add_renew_pos = add_labels_body
-        .find("conn.renew_lock()?")
-        .expect("add_node_labels_impl must renew the write lock before its label rewrite script");
-    let add_query_pos = add_labels_body
-        .find(".invoke(conn.as_mut())")
-        .expect("add_node_labels_impl must execute a Lua-atomic label rewrite script");
-    assert!(
-        add_read_pos < add_renew_pos && add_renew_pos < add_query_pos,
-        "add_node_labels_impl must renew the write lock after reading the node and before invoking the label rewrite script"
-    );
-
-    let remove_labels_body = function_block(NODES_SRC, "pub(crate) fn remove_node_labels_impl");
-    let remove_deindex_pos = remove_labels_body
-        .find("self.deindex_node_properties(")
-        .expect("remove_node_labels_impl must deindex removed labels before rewriting the node");
-    let remove_renew_pos = remove_labels_body
-        .find("conn.renew_lock()?")
-        .expect("remove_node_labels_impl must renew the write lock before its combined label rewrite script");
-    let remove_query_pos = remove_labels_body
-        .find(".invoke(conn.as_mut())")
-        .expect("remove_node_labels_impl must execute a Lua-atomic combined label rewrite script");
-    assert!(
-        remove_deindex_pos < remove_renew_pos && remove_renew_pos < remove_query_pos,
-        "remove_node_labels_impl must renew the write lock after deindexing and before invoking the combined label rewrite script"
-    );
-}
-
-#[test]
-fn ci25_edge_and_delete_mutators_renew_before_final_write() {
-    // create_edge_locked moved to a single Lua-atomic invocation (F2).
-    let create_edge_body = function_block(EDGES_SRC, "fn create_edge_locked");
-    let create_edge_renew_pos = create_edge_body.find("conn.renew_lock()?").expect(
-        "create_edge_locked must renew the write lock before invoking the Lua-atomic script",
-    );
-    let create_edge_script_pos = create_edge_body
-        .find("run_hot_write_script(edge_create_script()")
-        .expect("create_edge_locked must execute the F2 Lua-atomic edge-create script");
-    assert!(
-        create_edge_renew_pos < create_edge_script_pos,
-        "create_edge_locked must renew the write lock before invoking the Lua-atomic script"
-    );
-
-    let delete_edge_body = function_block(EDGES_SRC, "pub(crate) fn delete_edge_inner");
-    let delete_edge_renew_pos = delete_edge_body
-        .find("conn.renew_lock()?")
-        .expect("delete_edge_inner must renew the write lock before its delete script");
-    let delete_edge_query_pos = delete_edge_body
-        .find(".invoke(conn.as_mut())")
-        .expect("delete_edge_inner must execute a Lua-atomic delete script");
-    assert!(
-        delete_edge_renew_pos < delete_edge_query_pos,
-        "delete_edge_inner must renew the write lock before invoking its delete script"
-    );
-
-    let delete_node_body = function_block(NODES_SRC, "pub(crate) fn delete_node_impl");
-    let delete_node_query_pos = delete_node_body
-        .rfind(".invoke(conn.as_mut())")
-        .expect("delete_node_impl must execute a final Lua-atomic delete script");
-    let delete_node_renew_pos = delete_node_body[..delete_node_query_pos]
-        .rfind("conn.renew_lock()?")
-        .expect("delete_node_impl must renew the write lock before its final delete script");
-    assert!(
-        delete_node_renew_pos < delete_node_query_pos,
-        "delete_node_impl must renew the write lock before executing its final delete pipeline"
-    );
-
-    for (name, signature) in [
-        (
-            "set_edge_properties_impl",
-            "pub(crate) fn set_edge_properties_impl",
+            "remove_node_labels_impl",
+            NODES_SRC,
+            "pub(crate) fn remove_node_labels_impl",
+            "read_node_stored(",
+            "stored.guard(&mut commit",
         ),
         (
-            "replace_edge_properties_impl",
-            "pub(crate) fn replace_edge_properties_impl",
+            "delete_node_impl",
+            NODES_SRC,
+            "pub(crate) fn delete_node_impl",
+            "read_node_stored(",
+            "commit.set_is(&out_key",
         ),
         (
-            "remove_edge_property_impl",
-            "pub(crate) fn remove_edge_property_impl",
+            "update_edge_properties",
+            EDGES_SRC,
+            "fn update_edge_properties",
+            "read_edge_stored(",
+            "commit.field_is(&edge_key, \"props\"",
+        ),
+        (
+            "delete_edge_impl",
+            EDGES_SRC,
+            "pub(crate) fn delete_edge_impl",
+            "read_edge(",
+            "commit.exists(&edge_key, true)",
+        ),
+        (
+            "create_edge_impl",
+            EDGES_SRC,
+            "pub(crate) fn create_edge_impl",
+            "EXISTS",
+            "commit.exists(&src_key, true)",
         ),
     ] {
-        let body = function_block(EDGES_SRC, signature);
+        let body = function_block(source, signature);
         let read_pos = body
-            .find("read_edge(conn.as_mut(), graph, id.0)?")
-            .unwrap_or_else(|| panic!("{name} must read the current edge before rewriting it"));
-        let renew_pos = body.find("conn.renew_lock()?").unwrap_or_else(|| {
-            panic!("{name} must renew the write lock before the post-read HSET")
-        });
-        let hset_pos = body
-            .find("redis::cmd(\"HSET\")")
-            .unwrap_or_else(|| panic!("{name} must rewrite the edge hash with HSET"));
-        assert!(
-            read_pos < renew_pos && renew_pos < hset_pos,
-            "{name} must renew the write lock after reading the edge and before rewriting edge properties"
-        );
+            .find(read)
+            .unwrap_or_else(|| panic!("{name} must read the state it changes ({read})"));
+        let guard_pos = body
+            .find(guard)
+            .unwrap_or_else(|| panic!("{name} must guard the state it read ({guard})"));
+        assert!(read_pos < guard_pos, "{name} must guard what it read");
     }
 }
