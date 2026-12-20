@@ -5,7 +5,7 @@
 //! Each test exercises code paths through the public Cypher / Gremlin
 //! pipelines using `InMemoryGraphStore`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use cypher_core::executor::{ExecutionBudget, QueryExecutor, QueryResult};
@@ -136,12 +136,22 @@ fn gremlin_properties_no_filter() {
     let r = run_gremlin(&store, "g.V().properties()");
     // 4 people × 2 properties = 8 entries
     assert_eq!(r.rows.len(), 8);
-    let any_map = r
-        .rows
-        .iter()
-        .filter_map(|row| row.values().next())
-        .find(|v| matches!(v, Value::Map(_)));
-    assert!(any_map.is_some(), "expected a Map entry");
+    // A row is a HashMap, so the order of its values differs between runs.
+    // Look for the property Map among all of a row's values, not the first.
+    let mut keys = HashSet::new();
+    for row in &r.rows {
+        let property = row
+            .values()
+            .find_map(|v| match v {
+                Value::Map(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected a Map entry in every row, got {row:?}"));
+        if let Some(Value::Str(key)) = property.get("~key") {
+            keys.insert(key.as_ref());
+        }
+    }
+    assert_eq!(keys, HashSet::from(["age", "name"]));
 }
 
 #[test]

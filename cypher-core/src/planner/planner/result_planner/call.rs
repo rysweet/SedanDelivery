@@ -181,7 +181,6 @@ impl<'s> QueryPlanner<'s> {
             Operator::Call {
                 procedure,
                 yield_items,
-                yield_star: _,
                 ..
             } => {
                 if !yield_items.is_empty() {

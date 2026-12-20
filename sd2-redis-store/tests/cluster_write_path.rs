@@ -1672,20 +1672,36 @@ fn ci15d_batch_create_nodes_streams_large_requests_in_internal_sub_batches() {
     );
 }
 
+/// Batch node reads decode through `decode_node_batch_results`, which fails fast
+/// with `StorageError::Backend` on a node hash that has only one of `labels` and
+/// `props` (docs/batch-read-error-handling.md, "Fail-fast on first corruption").
+/// Only a hash with neither field is reported as a missing (`None`) entry.
 #[test]
-fn ci15e_batch_node_reads_treat_partial_hashes_as_missing_entries() {
+fn ci15e_batch_node_reads_return_backend_error_for_partial_hashes() {
     let helper_body = function_block(LIB_SRC, "pub(crate) fn read_nodes_batch");
     assert!(
-        helper_body.contains("partial node data detected during batch read"),
-        "read_nodes_batch must log partial node hashes as explicit corruption telemetry"
+        helper_body.contains("Self::decode_node_batch_results(graph, ids, raw)"),
+        "read_nodes_batch must decode its pipeline results through decode_node_batch_results"
+    );
+
+    let decoder_body = function_block(LIB_SRC, "pub(crate) fn decode_node_batch_results");
+    assert!(
+        decoder_body.contains("partial node data detected during batch read"),
+        "decode_node_batch_results must log partial node hashes as explicit corruption telemetry"
     );
     assert!(
-        helper_body.contains("record_backend_error();"),
-        "read_nodes_batch must increment backend error telemetry when it encounters a partial node hash"
+        decoder_body.contains("record_backend_error();"),
+        "decode_node_batch_results must increment backend error telemetry when it encounters a partial node hash"
     );
     assert!(
-        helper_body.contains("results.push(None);"),
-        "read_nodes_batch must preserve sparse batch-read semantics by treating partial node hashes as missing entries"
+        decoder_body.contains("return Err(StorageError::Backend {")
+            && decoder_body.contains("has partial fields"),
+        "decode_node_batch_results must fail fast with a Backend error for a partial node hash"
+    );
+    assert!(
+        decoder_body.contains("(None, None) => results.push(None),")
+            && decoder_body.matches("results.push(None)").count() == 1,
+        "decode_node_batch_results must report only a hash with neither labels nor props as missing"
     );
 }
 
@@ -1930,9 +1946,13 @@ fn ci17_missing_graph_reads_return_graph_not_found() {
     ));
 }
 
+/// A node hash with `labels` but no `props` is treated as corruption: batch
+/// reads fail fast with `StorageError::Backend` (docs/batch-read-error-handling.md,
+/// "Fail-fast on first corruption"), and edge endpoint validation, which reads
+/// through the same batch path, returns that error instead of `NodeNotFound`.
 #[test]
 #[ignore = "requires a running Redis at REDIS_URL"]
-fn ci17b_batch_reads_treat_partial_node_hashes_as_missing() {
+fn ci17b_batch_reads_return_backend_error_for_partial_node_hashes() {
     let store = standalone_store();
     let graph = unique_graph("partial-node-batch");
     let prefix = std::env::var("GQL_REDIS_KEY_PREFIX").unwrap_or_default();
@@ -1958,13 +1978,12 @@ fn ci17b_batch_reads_treat_partial_node_hashes_as_missing() {
         .query::<()>(&mut conn)
         .expect("partial node hash should be created");
 
-    let batch = store
-        .get_nodes_batch(&graph, &[cypher_core::storage::NodeId(partial_id)])
-        .expect("batch read should preserve sparse missing-node semantics");
-    assert_eq!(batch.len(), 1);
+    let corruption = format!("node {partial_id} in graph '{graph}' has partial fields");
+
+    let batch = store.get_nodes_batch(&graph, &[cypher_core::storage::NodeId(partial_id)]);
     assert!(
-        batch[0].is_none(),
-        "partial node hashes should appear as missing entries to batch-read callers"
+        matches!(&batch, Err(StorageError::Backend { msg }) if msg.contains(&corruption)),
+        "batch read should fail fast with a Backend error for a partial node hash, got {batch:?}"
     );
 
     let src = store
@@ -1974,20 +1993,18 @@ fn ci17b_batch_reads_treat_partial_node_hashes_as_missing() {
             props(&[("name", Value::Str("Alice".into()))]),
         )
         .expect("source node should be created");
+    let edges = store.batch_create_edges(
+        &graph,
+        vec![(
+            src,
+            cypher_core::storage::NodeId(partial_id),
+            "LINK".to_string(),
+            IndexMap::new(),
+        )],
+    );
     assert!(
-        matches!(
-            store.batch_create_edges(
-                &graph,
-                vec![(
-                    src,
-                    cypher_core::storage::NodeId(partial_id),
-                    "LINK".to_string(),
-                    IndexMap::new(),
-                )],
-            ),
-            Err(StorageError::NodeNotFound { id }) if id == partial_id
-        ),
-        "edge endpoint validation should still map partial node hashes to NodeNotFound"
+        matches!(&edges, Err(StorageError::Backend { msg }) if msg.contains(&corruption)),
+        "edge endpoint validation should return the Backend error for a partial node hash, got {edges:?}"
     );
 
     store
