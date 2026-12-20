@@ -48,6 +48,7 @@ pub async fn require_entra_auth(request: Request, next: Next) -> Response {
 
 /// Core auth-check logic, factored out so it can be unit-tested without
 /// requiring a running `Next` handler or global Entra config.
+#[allow(clippy::result_large_err)]
 async fn extract_and_validate(
     headers: &axum::http::HeaderMap,
     config: &EntraConfig,
