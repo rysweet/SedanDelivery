@@ -17,8 +17,8 @@ A multi-form-factor Rust graph engine for openCypher, Gremlin, and GQL (ISO/IEC 
 - [**Deploy Your Own Instance**](DEPLOY) — Full production deployment guide: prerequisites, Azure setup, scaling, HA, troubleshooting
 - [**Auto-Scaling Guide**](auto-scaling) — Horizontal scaling: architecture, write safety, KEDA metrics, connection lifecycle, testing, and configuration reference
 - [**Redis Cluster Mode**](cluster-mode) — Deploy against Redis Cluster: setup, validation, slot-local routing, and resharding checks
-- [**Cluster Consistency Contract**](cluster-consistency-contract) — Canonical user-facing guarantees: per-graph serializability, fencing tokens, hot-write atomicity, behavior under failure
-- [**Cluster Write Safety**](cluster-write-safety) — Mechanisms behind the contract: cluster-safe pipeline dispatch, fencing tokens, Lua-atomic hot writes, registry-backed metadata, the delete size guard, and the stuck `_deleting` runbook
+- [**Cluster Consistency Contract**](cluster-consistency-contract) — Canonical user-facing guarantees: per-graph serializability, stale-writer rejection, write atomicity, behavior under failure
+- [**Cluster Write Safety**](cluster-write-safety) — Mechanisms behind the contract: cluster-safe pipeline dispatch, guarded commits without a graph write lock, registry-backed metadata, the delete size guard, and the stuck `_deleting` runbook
 - [**Admin API**](admin-api) — Operational HTTP reference for the Redis-backed audit and finalize-delete routes
 - [**Graph Metadata Audit**](graph-metadata-audit) — Why `_labels`/`_reltypes`/`_propidx` registries drift, two-phase staleness detection, repair semantics, and conservative `_deleting` reporting
 - [**Read-After-Write Routing**](read-after-write-routing) — 5-second freshness window that pins Bolt session reads to the primary after a write, including explicit-transaction behavior, non-default database routing, and the executed outside-in validator

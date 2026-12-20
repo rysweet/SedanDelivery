@@ -9,8 +9,11 @@ use cypher_core::error::StorageError;
 use cypher_core::storage::validate_graph_name;
 use redis::ConnectionLike;
 
-use crate::keys::{key_label_names, key_propidx_manifest, key_reltype_names};
+use crate::keys::{
+    key_label, key_label_names, key_propidx_manifest, key_reltype, key_reltype_names,
+};
 use crate::lock::WRITE_LOCK_TTL_MS;
+use crate::writes::commit::{run_commit, Commit, Outcome};
 use crate::RedisGraphStore;
 
 mod finalize;
@@ -118,48 +121,56 @@ impl RedisGraphStore {
                 });
             }
 
-            let mut stale_labels =
-                self.recheck_stale_labels_under_lock(conn, graph, &candidate_labels)?;
-            let mut stale_reltypes =
-                self.recheck_stale_reltypes_under_lock(conn, graph, &candidate_reltypes)?;
-            let mut stale_propidx =
-                self.recheck_stale_propidx_under_lock(conn, graph, &candidate_propidx)?;
-            stale_labels.sort();
-            stale_reltypes.sort();
-            stale_propidx.sort();
+            // Entity writes take no lock, so one may register a label, type
+            // or index key again at any moment. Prune in one guarded commit
+            // that holds only while every pruned entry is still unused, and
+            // recheck when it does not.
+            let (stale_labels, stale_reltypes, stale_propidx) = loop {
+                let mut stale_labels =
+                    self.recheck_stale_labels_under_lock(conn, graph, &candidate_labels)?;
+                let mut stale_reltypes =
+                    self.recheck_stale_reltypes_under_lock(conn, graph, &candidate_reltypes)?;
+                let mut stale_propidx =
+                    self.recheck_stale_propidx_under_lock(conn, graph, &candidate_propidx)?;
+                stale_labels.sort();
+                stale_reltypes.sort();
+                stale_propidx.sort();
 
-            if !stale_labels.is_empty() {
-                conn.renew_lock()?;
-                let mut cmd = redis::cmd("SREM");
-                cmd.arg(self.kp(key_label_names(graph)));
+                let mut prune = Commit::new();
                 for label in &stale_labels {
-                    cmd.arg(label);
+                    prune.set_is::<&str>(&self.kp(key_label(graph, label)), &[]);
                 }
-                cmd.query::<i64>(conn.as_mut())
-                    .map_err(crate::backend_storage_error)?;
-            }
-
-            if !stale_reltypes.is_empty() {
-                conn.renew_lock()?;
-                let mut cmd = redis::cmd("SREM");
-                cmd.arg(self.kp(key_reltype_names(graph)));
                 for reltype in &stale_reltypes {
-                    cmd.arg(reltype);
+                    prune.set_is::<&str>(&self.kp(key_reltype(graph, reltype)), &[]);
                 }
-                cmd.query::<i64>(conn.as_mut())
-                    .map_err(crate::backend_storage_error)?;
-            }
-
-            if !stale_propidx.is_empty() {
-                conn.renew_lock()?;
-                let mut cmd = redis::cmd("SREM");
-                cmd.arg(self.kp(key_propidx_manifest(graph)));
                 for member in &stale_propidx {
-                    cmd.arg(member);
+                    if self.propidx_member_matches_graph(graph, member) {
+                        prune.exists(member, false);
+                    }
                 }
-                cmd.query::<i64>(conn.as_mut())
-                    .map_err(crate::backend_storage_error)?;
-            }
+                if !stale_labels.is_empty() {
+                    prune.srem(
+                        &self.kp(key_label_names(graph)),
+                        stale_labels.iter().cloned(),
+                    );
+                }
+                if !stale_reltypes.is_empty() {
+                    prune.srem(
+                        &self.kp(key_reltype_names(graph)),
+                        stale_reltypes.iter().cloned(),
+                    );
+                }
+                if !stale_propidx.is_empty() {
+                    prune.srem(
+                        &self.kp(key_propidx_manifest(graph)),
+                        stale_propidx.iter().cloned(),
+                    );
+                }
+                conn.renew_lock()?;
+                if run_commit(conn.as_mut(), &prune)? == Outcome::Applied {
+                    break (stale_labels, stale_reltypes, stale_propidx);
+                }
+            };
 
             let deleting_orphaned =
                 deleting && self.graph_cleanup_roots_absent_on(conn.as_mut(), graph)?;

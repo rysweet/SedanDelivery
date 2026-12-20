@@ -19,7 +19,8 @@ Both routes are subject to the consistency guarantees documented in the
 ## `POST /admin/graphs/{name}/audit`
 
 Audit one graph's Redis metadata registries and optionally prune entries that
-are still provably stale when re-checked under the graph write lock.
+are still provably stale when re-checked under the graph write lock (the
+prune is a guarded commit, so a concurrent node or edge write is never lost).
 
 ### Query parameters
 
@@ -80,7 +81,7 @@ it follows the same API-wide no-Entra posture as the rest of the HTTP surface.
 
 When `repair=false`, the `stale*` arrays are the lock-free read-phase snapshot.
 When `repair=true`, they are the subset revalidated under the graph write lock
-and then pruned.
+and then pruned in a guarded commit.
 
 ### Examples
 
@@ -141,13 +142,14 @@ returns `400 Bad Request`.
 
 ### What the route does
 
-Under a freshly acquired graph write lock with a fresh fence token:
+Under a freshly acquired graph write lock:
 
 1. Re-runs `audit_graph_metadata` with `repair=false`. If the result does not
    show `deletingOrphaned=true`, returns `409 Conflict`.
-2. Sweeps remaining `G:{g}:*` keys via cluster-safe `SCAN` + `UNLINK`,
-   including `G:{g}:write_lock_fence` and the lock key itself.
-3. `SREM`s `{name}` from `__sd2_registry:graphs`.
+2. `SREM`s `{name}` from `__sd2_registry:graphs`.
+3. Deletes the `G:{g}:_deleting` marker and moves the graph's fence counter
+   `G:{g}:write_lock_fence` on, in one step, so no node or edge write that
+   checked the graph earlier can land afterwards.
 4. Releases the lock.
 
 The operation is idempotent: re-invoking on a name that is no longer in the
