@@ -1672,20 +1672,36 @@ fn ci15d_batch_create_nodes_streams_large_requests_in_internal_sub_batches() {
     );
 }
 
+/// Batch node reads decode through `decode_node_batch_results`, which fails fast
+/// with `StorageError::Backend` on a node hash that has only one of `labels` and
+/// `props` (docs/batch-read-error-handling.md, "Fail-fast on first corruption").
+/// Only a hash with neither field is reported as a missing (`None`) entry.
 #[test]
-fn ci15e_batch_node_reads_treat_partial_hashes_as_missing_entries() {
+fn ci15e_batch_node_reads_return_backend_error_for_partial_hashes() {
     let helper_body = function_block(LIB_SRC, "pub(crate) fn read_nodes_batch");
     assert!(
-        helper_body.contains("partial node data detected during batch read"),
-        "read_nodes_batch must log partial node hashes as explicit corruption telemetry"
+        helper_body.contains("Self::decode_node_batch_results(graph, ids, raw)"),
+        "read_nodes_batch must decode its pipeline results through decode_node_batch_results"
+    );
+
+    let decoder_body = function_block(LIB_SRC, "pub(crate) fn decode_node_batch_results");
+    assert!(
+        decoder_body.contains("partial node data detected during batch read"),
+        "decode_node_batch_results must log partial node hashes as explicit corruption telemetry"
     );
     assert!(
-        helper_body.contains("record_backend_error();"),
-        "read_nodes_batch must increment backend error telemetry when it encounters a partial node hash"
+        decoder_body.contains("record_backend_error();"),
+        "decode_node_batch_results must increment backend error telemetry when it encounters a partial node hash"
     );
     assert!(
-        helper_body.contains("results.push(None);"),
-        "read_nodes_batch must preserve sparse batch-read semantics by treating partial node hashes as missing entries"
+        decoder_body.contains("return Err(StorageError::Backend {")
+            && decoder_body.contains("has partial fields"),
+        "decode_node_batch_results must fail fast with a Backend error for a partial node hash"
+    );
+    assert!(
+        decoder_body.contains("(None, None) => results.push(None),")
+            && decoder_body.matches("results.push(None)").count() == 1,
+        "decode_node_batch_results must report only a hash with neither labels nor props as missing"
     );
 }
 
