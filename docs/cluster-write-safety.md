@@ -312,6 +312,21 @@ cleanup roots still exist. Even when those roots are already gone, audit only
 reports `deletingOrphaned=true`; it does not auto-finalize delete state or
 release the graph name for reuse.
 
+### Large commits under steady writes (LOW)
+
+A guarded commit fails when any state it guards changes before it lands, so
+the larger the commit, the more often another writer gets there first. Two
+commits are large: each chunk of an index build guards the `labels` and
+`props` of up to `GQL_REDIS_INDEX_BATCH_SIZE` nodes (default 500), and
+`DETACH DELETE` guards both adjacency sets of the node it deletes. Under the
+graph lock these waited their turn; now, with steady writes to the indexed
+label or to the edges of a busy node, they can lose every round for 30 s and
+fail with `TransactionConflict`. The operator then sees
+`redis_write_commit_exhausted_total` rise and a warning "write gave up". A
+smaller `GQL_REDIS_INDEX_BATCH_SIZE` makes an index build less likely to
+lose; retry a failed `create_index` once the writes have eased (it clears
+what the failed build left, as above).
+
 ### Upgrading from a version with the graph write lock (MEDIUM)
 
 Before guarded commits, node and edge writes took the graph lock, and the
