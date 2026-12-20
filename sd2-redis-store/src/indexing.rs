@@ -15,6 +15,7 @@ use crate::keys::{
     key_node, key_propidx, key_propidx_manifest, value_to_index_key, IDX_SEP,
 };
 use crate::lock::WRITE_LOCK_TTL_MS;
+use crate::locked_conn::LockedRedisConn;
 use crate::reads::{for_each_set_page_locked, smembers_threshold};
 use crate::validation::{validate_label, validate_property_key};
 use crate::writes::commit::{
@@ -228,6 +229,22 @@ impl RedisGraphStore {
             let spec = format!("{label}{IDX_SEP}{property}");
             let indexes_key = self.kp(key_indexes(graph));
             let building_key = self.kp(key_indexes_building(graph));
+            // An index not in use may still have entries that a drop or a
+            // build that stopped part-way left behind. Take it out of the
+            // build set, so that no writer keeps it, and clear them; the fill
+            // below then starts from nothing. An index in use is filled again
+            // as it is, so that queries keep their results meanwhile.
+            let in_use: bool = redis::cmd("SISMEMBER")
+                .arg(&indexes_key)
+                .arg(&spec)
+                .query(conn.as_mut())
+                .map_err(crate::backend_storage_error)?;
+            if !in_use {
+                let mut stop = Commit::new();
+                stop.srem(&building_key, [spec.clone()]);
+                run_commit(conn.as_mut(), &stop)?;
+                self.clear_index_entries(conn, graph, label, property)?;
+            }
             // From here on every entity write keeps the new index up to date
             // (entity writes take no lock), while queries do not use it yet.
             let mut register = Commit::new();
@@ -304,6 +321,46 @@ impl RedisGraphStore {
         })
     }
 
+    /// Deletes every entry of one property index, found through the graph's
+    /// manifest of index keys, and takes those keys out of the manifest.
+    ///
+    /// Call it only while the index is in neither `indexes` nor
+    /// `indexes_building`. No writer then adds to the index's keys, and every
+    /// key was put in the manifest in the same commit as its first member, so
+    /// the manifest lists them all, including the keys of values that nodes
+    /// no longer hold.
+    fn clear_index_entries(
+        &self,
+        conn: &mut LockedRedisConn,
+        graph: &str,
+        label: &str,
+        property: &str,
+    ) -> Result<(), StorageError> {
+        let manifest_key = self.kp(key_propidx_manifest(graph));
+        let index_prefix = self.kp(key_propidx(graph, label, property, ""));
+        let mut keys: Vec<String> = Vec::new();
+        for_each_set_page_locked(conn, &manifest_key, smembers_threshold(), |_, members| {
+            keys.extend(
+                members
+                    .into_iter()
+                    .filter(|key| key.starts_with(&index_prefix)),
+            );
+            Ok(())
+        })?;
+        keys.sort_unstable();
+        keys.dedup();
+        for chunk in keys.chunks(100) {
+            conn.renew_lock()?;
+            let mut clear = Commit::new();
+            for key in chunk {
+                clear.del(key);
+            }
+            clear.srem(&manifest_key, chunk);
+            run_commit(conn.as_mut(), &clear)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn drop_index_impl(
         &self,
         graph: &str,
@@ -324,55 +381,9 @@ impl RedisGraphStore {
             unregister.srem(&self.kp(key_indexes_building(graph)), [spec]);
             run_commit(conn.as_mut(), &unregister)?;
 
-            // Reconstruct propidx keys from the indexed label set. This stays on
-            // slot-local graph keys and avoids cluster-unsafe SCAN.
-            let label_key = self.kp(key_label(graph, label));
-            for_each_set_page_locked(
-                conn,
-                &label_key,
-                smembers_threshold(),
-                |conn, label_members| {
-                    // Delete each page's propidx keys immediately. Repeated DELs
-                    // across later pages are harmless, so we do not need a
-                    // cross-page accumulator here.
-                    let mut keys_to_delete: Vec<String> = Vec::new();
-                    for chunk in label_members.chunks(500) {
-                        conn.renew_lock()?;
-                        let mut pipe = conn.pipeline();
-                        for id_str in chunk {
-                            if let Ok(id) = id_str.parse::<u64>() {
-                                pipe.cmd("HGET")
-                                    .arg(self.kp(key_node(graph, id)))
-                                    .arg("props");
-                            }
-                        }
-                        let results: Vec<Option<String>> =
-                            pipe.query(conn).map_err(crate::backend_storage_error)?;
-                        for json in results.into_iter().flatten() {
-                            let props = json_to_props(&json)?;
-                            if let Some(val) = props.get(property) {
-                                if !val.is_null() {
-                                    let vkey = value_to_index_key(val);
-                                    keys_to_delete
-                                        .push(self.kp(key_propidx(graph, label, property, &vkey)));
-                                }
-                            }
-                        }
-                    }
-                    keys_to_delete.sort_unstable();
-                    keys_to_delete.dedup();
-                    for chunk in keys_to_delete.chunks(100) {
-                        conn.renew_lock()?;
-                        let mut del = redis::cmd("DEL");
-                        for key in chunk {
-                            del.arg(key.as_str());
-                        }
-                        del.query::<()>(conn.as_mut())
-                            .map_err(crate::backend_storage_error)?;
-                    }
-                    Ok(())
-                },
-            )?;
+            // Writers no longer add to the index's keys, so the manifest
+            // lists every one of them, whatever the nodes hold by now.
+            self.clear_index_entries(conn, graph, label, property)?;
             Ok(())
         })
     }

@@ -188,7 +188,7 @@ What each write guards:
 | Set or remove properties, add or remove labels | the node's `labels` and `props` fields (or the edge's `props`) are the ones read |
 | Delete node | the node's `labels` and `props` and its adjacency sets are the ones read; `DETACH DELETE` removes those edges in the same commit |
 | Delete edge | the edge exists |
-| Batch create | one commit per chunk of `GQL_REDIS_BATCH_PIPELINE_CHUNK_SIZE` items, with the same guards for each item |
+| Batch create | one commit per chunk of `GQL_REDIS_BATCH_PIPELINE_CHUNK_SIZE` items, with the same guards for each item: each reserved node or edge key is still absent, since another writer can put an entity with an injected `_sd2_id` or `_sd2_eid` there between the reservation and the commit |
 
 When a guard fails, the write reads again and builds a new commit after a
 random pause of at most 20 ms. When what it reads shows that the write can no
@@ -218,7 +218,19 @@ that commit on, every node write keeps the new index up to date. The build
 then fills the index from the existing nodes in guarded chunks (each chunk
 guards the `labels` and `props` of the nodes it indexes) and finally moves the
 index from `indexes_building` to `indexes` in one commit. `drop_index`
-removes it from both sets in one commit.
+removes it from both sets in one commit, after which no writer adds to its
+keys. It then deletes every key of the index that the manifest `G:{g}:_propidx`
+lists, and takes them out of the manifest. It does not work the keys out from
+the values the nodes hold now: a node that changed or was deleted after the
+index left the sets would keep its old entry. Every index key enters the
+manifest in the same commit as its first member, so the manifest lists them
+all.
+
+`create_index` on an index that is not in use first takes it out of
+`indexes_building` and clears its keys the same way, so a build or drop that
+stopped part-way leaves nothing that the new index would return. An index
+already in use is filled again as it is, so queries keep their results
+meanwhile.
 
 ### Batches
 
@@ -299,6 +311,18 @@ not resume deletion and does not clear an active marker while graph-owned
 cleanup roots still exist. Even when those roots are already gone, audit only
 reports `deletingOrphaned=true`; it does not auto-finalize delete state or
 release the graph name for reuse.
+
+### Upgrading from a version with the graph write lock (MEDIUM)
+
+Before guarded commits, node and edge writes took the graph lock, and the
+graph-level operations relied on that: an older `create_index` fills the index
+first and registers it afterwards, and an older `delete_graph` collects the
+keys to delete before it sets `_deleting`. A new writer, which takes no lock,
+can commit inside either window, and the index then misses the node, or the
+delete leaves keys behind. Replace every instance at once, or run no
+graph-level operation (`create_index`, `drop_index`, `delete_graph`, metadata
+repair, `finalize_delete`) while any instance of the earlier version still
+serves the same Redis.
 
 ### Graph registry remains separate from per-graph slot-local keys
 

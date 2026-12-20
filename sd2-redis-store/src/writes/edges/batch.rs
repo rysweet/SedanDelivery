@@ -138,7 +138,7 @@ impl RedisGraphStore {
             .collect::<Result<_, StorageError>>()?;
 
         // Each chunk is one guarded commit that holds only while every
-        // endpoint it links still exists.
+        // endpoint it links still exists and none of its edge IDs is taken.
         for chunk in prepared.chunks(chunk_size) {
             let mut attempts = 0;
             commit_with_retry(&mut conn, |conn| {
@@ -154,6 +154,9 @@ impl RedisGraphStore {
                     let id_str = eid.0.to_string();
                     commit.exists(&self.kp(key_node(graph, src.0)), true);
                     commit.exists(&self.kp(key_node(graph, dst.0)), true);
+                    // The ID was reserved, not written: another writer can
+                    // put an edge with an injected `_sd2_eid` there first.
+                    commit.exists(&self.kp(key_edge(graph, eid.0)), false);
                     commit.sadd(&self.kp(key_reltype_names(graph)), [rel_type.clone()]);
                     commit.sadd(&self.kp(key_edges_set(graph)), [id_str.clone()]);
                     commit.sadd(&self.kp(key_reltype(graph, rel_type)), [id_str]);

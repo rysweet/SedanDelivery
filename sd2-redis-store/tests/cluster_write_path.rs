@@ -2275,6 +2275,12 @@ fn ci21_long_running_write_paths_renew_lock() {
             "drop_index_impl",
             INDEXING_SRC,
             "pub(crate) fn drop_index_impl",
+            &["self.clear_index_entries(", "conn.renew_lock()?"][..],
+        ),
+        (
+            "clear_index_entries",
+            INDEXING_SRC,
+            "fn clear_index_entries",
             &["for_each_set_page_locked(", "conn.renew_lock()?"][..],
         ),
         (
