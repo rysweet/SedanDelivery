@@ -41,10 +41,12 @@ the same cluster node.
 | `G:{g}:nodes` | Set | All node IDs in the graph |
 | `G:{g}:edges` | Set | All edge IDs in the graph |
 | `G:{g}:indexes` | Set | Active property indexes: `"{label}\x00{property}"` members |
+| `G:{g}:indexes_building` | Set | Property indexes `create_index` is still filling; node writes already maintain them |
 | `G:{g}:_deleting` | String | Marker set while `delete_graph` cleanup is in progress and retryable |
 | `G:{g}:_propidx` | Set | Manifest of fully-qualified propidx keys for delete-time cleanup |
 | `G:{g}:propidx:{label}\x00{prop}\x00{value_key}` | Set | Node IDs matching this (label, property, value) triple |
-| `G:{g}:write_lock` | String | Distributed write-lock token (CAS acquire, CAS renew, CAS release) |
+| `G:{g}:write_lock` | String | Graph-level write-lock token (CAS acquire, CAS renew, CAS release); taken by graph-level operations only |
+| `G:{g}:write_lock_fence` | String | Counter moved on by every graph-level operation and when `_deleting` is cleared; every node and edge write guards it; outlives the graph |
 
 Where `{g}` is the graph name (the hash tag content).
 
@@ -169,22 +171,31 @@ This design trades eager cleanup for cluster-safe enumeration and simpler write
 paths.
 
 `POST /admin/graphs/{g}/audit` is the explicit Redis-only repair path for these
-registries. With `repair=true`, it re-checks candidate `_labels`, `_reltypes`,
-and `_propidx` members under the graph write lock before pruning them. It stays
+registries. With `repair=true`, it takes the graph write lock and prunes candidate
+`_labels`, `_reltypes` and `_propidx` members in a guarded commit that applies
+only while each backing set is still empty (or each propidx key still absent). It stays
 graph-scoped and does not attempt any global scan or speculative rebuild.
 
 ## Write-Lock Semantics
 
-`G:{g}:write_lock` is a CAS-style lease:
+`G:{g}:write_lock` is a CAS-style lease, taken only by graph-level operations
+(`create_graph`, `delete_graph`, `create_index`, `drop_index`, metadata repair,
+`finalize_delete`):
 
-- acquire: `SET ... NX PX <ttl>`
+- acquire: `SET ... NX PX <ttl>`, and `INCR G:{g}:write_lock_fence`
 - renew: compare token, then `PEXPIRE`
 - release: compare token, then `DEL`
 
-Long-running same-graph write paths renew the lease while they process large
-sets or batch loops. A mutation only reports success if the final CAS release
-still proves ownership; otherwise it returns `TransactionConflict` instead of a
-false success.
+Long-running graph-level operations renew the lease while they process large
+sets. An operation only reports success if the final CAS release still proves
+ownership; otherwise it returns `TransactionConflict` instead of a false
+success.
+
+Node and edge writes take no lock. Each is one guarded commit: a Lua script
+that checks the state the write was computed from (the entity's hash fields,
+the graph's fence counter, the absence of `_deleting`, the index sets) and
+applies the changes only if it is unchanged. See
+[Cluster Write Safety](cluster-write-safety#guarded-commits).
 
 ---
 

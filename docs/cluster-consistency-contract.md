@@ -16,8 +16,8 @@ and the Redis module command set all defer to.
 - [Scope](#scope)
 - [Per-Graph Serializability](#per-graph-serializability)
 - [No Cross-Graph Transactions](#no-cross-graph-transactions)
-- [Fencing Tokens and Stale-Writer Rejection](#fencing-tokens-and-stale-writer-rejection)
-- [Hot-Write Atomicity (Single Node, Single Edge)](#hot-write-atomicity-single-node-single-edge)
+- [Stale-Writer Rejection](#stale-writer-rejection)
+- [Write Atomicity](#write-atomicity)
 - [Behavior Under Failure](#behavior-under-failure)
 - [Error Surfaces](#error-surfaces)
 - [Audit and Repair Endpoints](#audit-and-repair-endpoints)
@@ -41,22 +41,31 @@ these guarantees trivially.
 
 ## Per-Graph Serializability
 
-For any one named graph, concurrent writers are **serializable** with respect to
-each other. The mechanism is:
+For any one named graph, concurrent writes are **serializable** with respect
+to each other, one storage operation (create, update, label change, delete) at
+a time. The mechanism is:
 
-1. **Per-graph write lock** at `G:{g}:write_lock` with a UUID lease token.
-2. **Monotonic fence counter** at `G:{g}:write_lock_fence` incremented on every
-   successful acquire.
-3. **Server-side fence validation** at every lease renewal and inside every
-   slot-local Lua hot-write script.
+1. **Guarded commits.** Each node or edge write reads without a lock and
+   sends its changes as one slot-local Lua script that first checks the state
+   the changes were computed from. If that state changed, nothing is written
+   and the write is computed again from fresh reads. The write therefore takes
+   effect as if it had run alone at the moment its script ran.
+2. **Per-graph write lock** at `G:{g}:write_lock`, taken only by graph-level
+   operations (`create_graph`, `delete_graph`, `create_index`, `drop_index`,
+   metadata repair, `finalize_delete`), which serializes them among
+   themselves.
+3. **Fence counter** at `G:{g}:write_lock_fence`, moved on by every
+   graph-level operation and when a deleted graph's `_deleting` marker is
+   cleared. Every node and edge write guards it, so no write lands in a graph
+   that was deleted after the write checked it.
 
-A writer that loses its lease — because it stalled past TTL and a competing
-writer acquired — cannot land any further mutations. The next renew or hot-write
-returns `LockFenced` and the operation fails closed.
+Writers on one graph do not wait for each other and are not refused because
+another writer was busy. Two writes to the same entity take turns; a write
+whose guards keep failing for 30 s fails with `TransactionConflict`.
 
 Reads are not lock-coordinated. A read returns a consistent view as of the
-moment its component commands executed; readers may observe writes from any
-serialized writer that completed before them.
+moment its component commands executed; readers may observe any write that
+completed before them.
 
 ---
 
@@ -82,63 +91,45 @@ discriminator.
 
 ---
 
-## Fencing Tokens and Stale-Writer Rejection
+## Stale-Writer Rejection
 
-Every write lock acquisition produces a `(token, fence)` pair:
+A writer that stalls between its reads and its commit cannot land a stale
+write: its commit's guards compare the entities it read, the graph's fence
+counter and the `_deleting` marker with their values at commit time, inside
+the same script that applies the changes. If anything moved, nothing is
+written and the write is computed again (or fails with `GraphNotFound`,
+`NodeNotFound` or `ConstraintViolation` when it can no longer succeed). There
+is no lease to lose, so this holds however long the writer stalls.
 
-- `token` — UUIDv4 lease identifier (back-compat with the pre-hardening lock)
-- `fence` — `u64` from `INCR G:{g}:write_lock_fence`
-
-Both are validated server-side via Lua at two checkpoints:
-
-| Checkpoint | Script | Failure mode |
-|---|---|---|
-| Lease renew | `CAS_RENEW_SCRIPT` | `LockFenced` if either token or fence does not match |
-| Hot-write Lua (node create, edge create) | `NODE_CREATE_WITH_LABELS_SCRIPT`, `EDGE_CREATE_WITH_ADJACENCY_SCRIPT` | `STALE_FENCE` Redis error → `LockFenced` |
-
-Renewals happen at roughly `lock_ttl / 3`, so a stalled writer is detected and
-fenced within one renewal interval of the competing acquire — bounded by
-`lock_ttl / 3` (≈ 1.7 s with the default 5 s lease).
-
-### Why fences are kept separate from lease tokens
-
-UUID lease tokens defend against accidentally releasing somebody else's lock.
-Monotonic fences defend against a writer that legitimately held the lock,
-stalled, lost it, and then tried to land late writes against shared state. The
-two failure modes are distinct, and the new `LockFenced` error variant lets
-clients and operators see the difference in metrics and logs.
+Graph-level operations still hold a UUID lease on `G:{g}:write_lock`, renewed
+at roughly `lock_ttl / 3`; an operation that loses its lease fails with
+`TransactionConflict` instead of reporting a false success.
 
 ---
 
-## Hot-Write Atomicity (Single Node, Single Edge)
+## Write Atomicity
 
-Single-entity hot-write paths are now atomic per Redis slot:
+Every single node or edge write is atomic per Redis slot:
 
-| Operation | Script | Atomic across |
-|---|---|---|
-| `CREATE (n:Label1:Label2 {props})` (single node) | `NODE_CREATE_WITH_LABELS_SCRIPT` | node hash + nodes set + per-label sets + label registry |
-| `CREATE (a)-[:R {props}]->(b)` (single edge) | `EDGE_CREATE_WITH_ADJACENCY_SCRIPT` | edge hash + edges set + per-reltype set + outbound adjacency + inbound adjacency + reltype registry |
+| Operation | Atomic across |
+|---|---|
+| `CREATE (n:Label1:Label2 {props})` (single node) | node hash + nodes set + per-label sets + label registry + property-index entries |
+| `CREATE (a)-[:R {props}]->(b)` (single edge) | edge hash + edges set + per-reltype set + outbound adjacency + inbound adjacency + reltype registry |
+| `SET`, `REMOVE` of properties or labels | node or edge hash + label sets + property-index entries |
+| `DELETE`, `DETACH DELETE` | node hash + its sets and index entries + (with `DETACH`) every edge removed |
 
-Because all keys touched by either script share the `{g}` hash tag, the script
-executes inside a single Redis slot and is fully atomic. This closes the
-previously documented partial-write windows where:
+Because all keys of a commit share the `{g}` hash tag, the script executes
+inside a single Redis slot and is fully atomic. A `MATCH (n:Label)` never sees
+`n` before its label set was updated, and a `MATCH (a)-[:R]->(b)` never sees
+the edge hash before both adjacency entries were written.
 
-- a `MATCH (n:Label)` could see `n` before its label set was updated, or
-- a `MATCH (a)-[:R]->(b)` could see the edge hash before the reverse
-  `(b)<-[:R]-(a)` adjacency was written.
+### Batches
 
-### What is **not** Lua-ified
-
-Bulk and manifest paths are intentionally untouched:
-
-- multi-row `UNWIND ... CREATE` of nodes
-- multi-row `UNWIND ... CREATE` of edges
-- `LOAD CSV`-style bulk import
-- `delete_graph` cleanup walk
-
-Bulk paths still use slot-local pipelines and inherit the per-graph lock + fence
-protection at lease-renewal cadence. That trade-off is documented in
-[ADR-005](ADR-005-cluster-pipeline-atomicity).
+Multi-row `UNWIND ... CREATE` of nodes or edges and bulk imports are one
+guarded commit per chunk of `GQL_REDIS_BATCH_PIPELINE_CHUNK_SIZE` rows. Each
+chunk is atomic; a batch of more than one chunk is not, and another writer may
+commit between two of its chunks. The `delete_graph` cleanup walk runs under
+the graph lock with plain commands.
 
 ---
 
@@ -146,43 +137,40 @@ protection at lease-renewal cadence. That trade-off is documented in
 
 | Failure | Visible result | Recovery |
 |---|---|---|
-| Writer crashes mid-bulk | Partial writes possible; lock TTL expires; next writer fences out the dead one | Run `POST /admin/graphs/{name}/audit?repair=true` to prune stale registry entries |
-| TCP drop mid-Lua hot-write | No effect (Lua is atomic per slot — the script either ran or did not) | None required |
-| TCP drop mid-bulk pipeline | Some commands of the pipeline may have applied | Audit + repair as above |
-| Lease stolen by competing writer | Original writer sees `LockFenced` on next renew or hot-write | None required; client should retry on the same connection |
+| Writer crashes mid-batch | Earlier chunks applied, later ones not; each chunk is whole | None required for consistency; re-run the rest of the batch |
+| TCP drop during a node or edge write | The script either ran whole or did not run | None required |
+| Two writers change the same entity | One commits, the other reads again and commits after it | None required |
+| Graph-level operation loses its lease | It fails with `TransactionConflict` | Retry the operation |
 | `delete_graph` interrupted before the marker is cleared | Graph stuck in `_deleting` state; new `create_graph` of the same name is rejected | Operator runs `POST /admin/graphs/{name}/finalize-delete?confirm=true` after audit reports `deletingOrphaned=true` |
-| Cluster reshard in flight | Pipelines and hot-write scripts retry through `cluster_pipe()` MOVED handling | None required |
+| Cluster reshard in flight | Pipelines and commit scripts retry through `cluster_pipe()` MOVED handling | None required |
 
 ---
 
 ## Error Surfaces
 
-The hardening package introduces one new error variant: `StorageError::LockFenced`.
-Its mapping across surfaces:
+Node and edge writes report:
 
-| Surface | Code / Token | Client retry guidance |
-|---|---|---|
-| REST | `423 Locked` with body `{"error":"lock_fenced","graph":"<name>"}` | Retry once with small jitter (50–200 ms); do not retry indefinitely |
-| Bolt v4.4 | `Neo.TransientError.Transaction.LockClientStopped` (driver-retryable) | Standard Neo4j driver retry policy applies |
-| Redis module | `-FENCED <graph>` RESP error | Retry once; treat repeated fences as a contention signal |
-| Internal | `StorageError::LockFenced { graph: String }` (defined in `cypher-core::error`) | — |
+| Condition | Error |
+|---|---|
+| The graph is gone, or is being deleted | `GraphNotFound` |
+| A node the write needs is gone | `NodeNotFound` / `EdgeNotFound` |
+| An injected or allocated ID is already taken | `ConstraintViolation` |
+| The guards kept failing for 30 s | `TransactionConflict` |
 
-Distinct from `TransactionConflict` (which means "lease was already lost"),
-`LockFenced` means "lease was lost and a server-side fence proved it." Clients
-should retry both, but the metrics are separate so operators can tell drift
-from abandonment. Both are uncommon under healthy operation; persistent
-`LockFenced` rejections indicate either pathological writer stalls or
-lock-TTL misconfiguration, not a normal retry loop.
+`StorageError::LockFenced` and its mappings (REST `423 Locked`, Bolt
+`Neo.TransientError.Transaction.LockClientStopped`, Redis module `-FENCED`)
+remain defined, but the Redis store no longer returns it.
 
-### Metric
+### Metrics
 
 ```
-sd2_redis_lock_fence_rejected_total{graph="<name>"}
+redis_write_commit_conflicts_total
+redis_write_commit_exhausted_total
 ```
 
-`LockFenced` is **not** counted in `sedandelivery_bolt_backend_errors_total`
-and does **not** count toward the resharding-resilience zero-backend-errors
-gate. That distinction is verified by `scripts/test-resharding-resilience.sh`.
+The first counts commits that were computed again because another writer got
+there first; the second counts writes that gave up with `TransactionConflict`.
+Neither is counted in `sedandelivery_bolt_backend_errors_total`.
 
 ---
 
@@ -191,7 +179,7 @@ gate. That distinction is verified by `scripts/test-resharding-resilience.sh`.
 | Endpoint | Purpose | Required state |
 |---|---|---|
 | `POST /admin/graphs/{name}/audit` | Detect stale registry members and orphaned `_deleting` markers | Any |
-| `POST /admin/graphs/{name}/audit?repair=true` | Prune stale `_labels`, `_reltypes`, `_propidx` members under the graph write lock | Graph exists |
+| `POST /admin/graphs/{name}/audit?repair=true` | Prune stale `_labels`, `_reltypes`, `_propidx` members (graph write lock, plus a guarded commit per prune) | Graph exists |
 | `POST /admin/graphs/{name}/finalize-delete?confirm=true` | Clear an orphaned `_deleting` marker and release the graph name | Audit must report `deletingOrphaned=true` |
 
 See [Admin API](admin-api) for full request/response schemas and
@@ -210,9 +198,9 @@ for the operational procedure.
   does not add a write-ahead log on top of Redis Cluster.
 - **No automatic finalize of stuck deletes.** `finalize-delete` is always an
   operator-confirmed action; audit will never clear `_deleting` on its own.
-- **No transactional read-modify-write on bulk paths.** Bulk paths are
-  serialized per graph but not slot-atomic; the audit/repair endpoints exist
-  to clean up the bounded drift this admits.
+- **No atomicity across chunks of a batch.** Each chunk of a batch is atomic,
+  but a batch larger than one chunk is not, and other writers may commit
+  between its chunks.
 
 ---
 

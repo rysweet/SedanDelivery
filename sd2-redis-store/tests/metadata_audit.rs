@@ -210,12 +210,18 @@ fn metadata_audit_repairs_stale_propidx_manifest_after_drop_index() {
         .drop_index(&graph, "Person", "name")
         .expect("drop_index should succeed");
 
-    let manifest_after_drop = smembers_sorted(&mut conn, &manifest_key);
     assert!(
-        !manifest_after_drop.is_empty(),
-        "drop_index currently leaves stale manifest members behind; this test must create repairable drift"
+        smembers_sorted(&mut conn, &manifest_key).is_empty(),
+        "drop_index should take the dropped index's keys out of the manifest"
     );
-    for member in &manifest_after_drop {
+    // The drift the audit repairs: manifest members whose propidx keys are
+    // gone, as a drop that stopped part-way leaves them.
+    for member in &manifest_before_drop {
+        redis::cmd("SADD")
+            .arg(&manifest_key)
+            .arg(member)
+            .query::<i64>(&mut conn)
+            .expect("stale manifest member should be injected");
         let exists: i64 = redis::cmd("EXISTS")
             .arg(member)
             .query(&mut conn)
