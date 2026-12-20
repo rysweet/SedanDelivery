@@ -42,7 +42,7 @@ impl<'a> QueryExecutor<'a> {
         }
         // For select() after group(): the row may contain a Map value.
         // Try looking up output_key as a map key in any Map values in the row.
-        for (_k, v) in row.iter() {
+        for v in row.values() {
             if let Value::Map(m) = v {
                 if let Some(map_val) = m.get(output_key) {
                     return Some(map_val.clone());

@@ -41,7 +41,7 @@ macro_rules! delegate {
             self.inner.$name()
         }
     };
-    ($name:ident(&self, $($arg:ident : $ty:ty),+) -> $ret:ty) => {
+    ($name:ident(&self, $($arg:ident : $ty:ty),+ $(,)?) -> $ret:ty) => {
         fn $name(&self, $($arg: $ty),+) -> $ret {
             self.inner.$name($($arg),+)
         }
@@ -85,7 +85,13 @@ impl GraphStore for TrackingStore {
         self.inner.get_edges_batch(graph, ids)
     }
 
-    delegate!(find_nodes_by_label(&self, graph: &str, label: &str) -> Result<Vec<NodeId>, cypher_core::error::StorageError>);
+    delegate!(
+        find_nodes_by_label(
+            &self,
+            graph: &str,
+            label: &str,
+        ) -> Result<Vec<NodeId>, cypher_core::error::StorageError>
+    );
 
     fn find_nodes_by_label_and_property(
         &self,
@@ -98,9 +104,27 @@ impl GraphStore for TrackingStore {
             .find_nodes_by_label_and_property(graph, label, property, range)
     }
 
-    delegate!(find_edges_by_type(&self, graph: &str, rel_type: &str) -> Result<Vec<EdgeId>, cypher_core::error::StorageError>);
-    delegate!(out_edges(&self, graph: &str, node_id: NodeId) -> Result<Vec<AdjEntry>, cypher_core::error::StorageError>);
-    delegate!(in_edges(&self, graph: &str, node_id: NodeId) -> Result<Vec<AdjEntry>, cypher_core::error::StorageError>);
+    delegate!(
+        find_edges_by_type(
+            &self,
+            graph: &str,
+            rel_type: &str,
+        ) -> Result<Vec<EdgeId>, cypher_core::error::StorageError>
+    );
+    delegate!(
+        out_edges(
+            &self,
+            graph: &str,
+            node_id: NodeId,
+        ) -> Result<Vec<AdjEntry>, cypher_core::error::StorageError>
+    );
+    delegate!(
+        in_edges(
+            &self,
+            graph: &str,
+            node_id: NodeId,
+        ) -> Result<Vec<AdjEntry>, cypher_core::error::StorageError>
+    );
 
     fn out_edges_by_type(
         &self,
@@ -120,10 +144,26 @@ impl GraphStore for TrackingStore {
         self.inner.in_edges_by_type(graph, node_id, rel_types)
     }
 
-    delegate!(out_edge_ids(&self, graph: &str, node_id: NodeId) -> Result<Vec<EdgeId>, cypher_core::error::StorageError>);
-    delegate!(in_edge_ids(&self, graph: &str, node_id: NodeId) -> Result<Vec<EdgeId>, cypher_core::error::StorageError>);
-    delegate!(all_node_ids(&self, graph: &str) -> Result<Vec<NodeId>, cypher_core::error::StorageError>);
-    delegate!(all_edge_ids(&self, graph: &str) -> Result<Vec<EdgeId>, cypher_core::error::StorageError>);
+    delegate!(
+        out_edge_ids(
+            &self,
+            graph: &str,
+            node_id: NodeId,
+        ) -> Result<Vec<EdgeId>, cypher_core::error::StorageError>
+    );
+    delegate!(
+        in_edge_ids(
+            &self,
+            graph: &str,
+            node_id: NodeId,
+        ) -> Result<Vec<EdgeId>, cypher_core::error::StorageError>
+    );
+    delegate!(
+        all_node_ids(&self, graph: &str) -> Result<Vec<NodeId>, cypher_core::error::StorageError>
+    );
+    delegate!(
+        all_edge_ids(&self, graph: &str) -> Result<Vec<EdgeId>, cypher_core::error::StorageError>
+    );
 
     fn create_node(
         &self,
@@ -182,8 +222,22 @@ impl GraphStore for TrackingStore {
         self.inner.replace_edge_properties(graph, id, properties)
     }
 
-    delegate!(remove_node_property(&self, graph: &str, id: NodeId, key: &str) -> Result<(), cypher_core::error::StorageError>);
-    delegate!(remove_edge_property(&self, graph: &str, id: EdgeId, key: &str) -> Result<(), cypher_core::error::StorageError>);
+    delegate!(
+        remove_node_property(
+            &self,
+            graph: &str,
+            id: NodeId,
+            key: &str,
+        ) -> Result<(), cypher_core::error::StorageError>
+    );
+    delegate!(
+        remove_edge_property(
+            &self,
+            graph: &str,
+            id: EdgeId,
+            key: &str,
+        ) -> Result<(), cypher_core::error::StorageError>
+    );
 
     fn add_node_labels(
         &self,
@@ -203,9 +257,23 @@ impl GraphStore for TrackingStore {
         self.inner.remove_node_labels(graph, id, labels)
     }
 
-    delegate!(delete_node(&self, graph: &str, id: NodeId, detach: bool) -> Result<(), cypher_core::error::StorageError>);
-    delegate!(delete_edge(&self, graph: &str, id: EdgeId) -> Result<(), cypher_core::error::StorageError>);
-    delegate!(list_indexes(&self, graph: &str) -> Result<Vec<IndexDescriptor>, cypher_core::error::StorageError>);
+    delegate!(
+        delete_node(
+            &self,
+            graph: &str,
+            id: NodeId,
+            detach: bool,
+        ) -> Result<(), cypher_core::error::StorageError>
+    );
+    delegate!(
+        delete_edge(&self, graph: &str, id: EdgeId) -> Result<(), cypher_core::error::StorageError>
+    );
+    delegate!(
+        list_indexes(
+            &self,
+            graph: &str,
+        ) -> Result<Vec<IndexDescriptor>, cypher_core::error::StorageError>
+    );
 
     fn create_index(
         &self,
@@ -229,8 +297,15 @@ impl GraphStore for TrackingStore {
     delegate!(delete_graph(&self, name: &str) -> Result<(), cypher_core::error::StorageError>);
     delegate!(graph_exists(&self, name: &str) -> Result<bool, cypher_core::error::StorageError>);
     delegate!(list_graphs(&self) -> Result<Vec<String>, cypher_core::error::StorageError>);
-    delegate!(graph_stats(&self, graph: &str) -> Result<GraphStats, cypher_core::error::StorageError>);
-    delegate!(all_label_names(&self, graph: &str) -> Result<Vec<String>, cypher_core::error::StorageError>);
+    delegate!(
+        graph_stats(&self, graph: &str) -> Result<GraphStats, cypher_core::error::StorageError>
+    );
+    delegate!(
+        all_label_names(
+            &self,
+            graph: &str,
+        ) -> Result<Vec<String>, cypher_core::error::StorageError>
+    );
 
     fn with_read_consistency(&self, consistency: ReadConsistency) -> Option<Arc<dyn GraphStore>> {
         Some(Arc::new(Self {
