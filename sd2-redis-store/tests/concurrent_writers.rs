@@ -569,3 +569,221 @@ fn batch_edges_whose_endpoint_is_deleted_fail_at_once() {
     }
     store.delete_graph(&graph).expect("delete graph");
 }
+
+/// An edge that another writer puts inside the IDs an edge batch has reserved,
+/// before the batch writes them, is never overwritten: the batch fails with
+/// `ConstraintViolation`, and the edge keeps its own ends and type.
+#[test]
+#[ignore = "requires a running Redis at GQL_REDIS_URL or REDIS_URL"]
+fn an_edge_batch_never_overwrites_an_edge_written_inside_its_reserved_ids() {
+    const RESERVED_AFTER: u64 = 100;
+    const TAKEN: u64 = 120;
+    const BATCH: usize = 40;
+    let store = store();
+    let graph = unique_graph("edge-batch-taken-id");
+    store.create_graph(&graph).expect("create graph");
+    let ids = store
+        .batch_create_nodes(
+            &graph,
+            (0..4)
+                .map(|n| (vec!["Item".to_string()], props(&[("n", int(n))])))
+                .collect(),
+        )
+        .expect("create the nodes");
+    let taken = store
+        .create_edge(
+            &graph,
+            ids[0],
+            ids[1],
+            "MINE".to_string(),
+            props(&[("_sd2_eid", Value::Int(TAKEN as i64))]),
+        )
+        .expect("create an edge with an injected id");
+    assert_eq!(taken.0, TAKEN);
+    // In the race, the batch's INCRBY ran before that edge was written, so the
+    // injected ID left the sequence where the batch had moved it. Putting the
+    // sequence back below the taken ID gives the batch the same range.
+    let prefix = key_prefix();
+    let mut conn = redis_conn();
+    redis::cmd("SET")
+        .arg(format!("{prefix}G:{{{graph}}}:edge_seq"))
+        .arg(RESERVED_AFTER)
+        .query::<()>(&mut *conn)
+        .expect("put the edge sequence back");
+
+    let result = store.batch_create_edges(
+        &graph,
+        (0..BATCH)
+            .map(|_| (ids[2], ids[3], "THEIRS".to_string(), props(&[])))
+            .collect(),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(cypher_core::error::StorageError::ConstraintViolation { .. })
+        ),
+        "a batch whose range holds a taken edge ID must fail, not overwrite it: {result:?}"
+    );
+    let (src, dst, rel_type): (String, String, String) = redis::cmd("HMGET")
+        .arg(format!("{prefix}G:{{{graph}}}:edge:{TAKEN}"))
+        .arg("src")
+        .arg("dst")
+        .arg("rel_type")
+        .query(&mut *conn)
+        .expect("read the taken edge");
+    assert_eq!(
+        (src, dst, rel_type),
+        (
+            ids[0].0.to_string(),
+            ids[1].0.to_string(),
+            "MINE".to_string()
+        ),
+        "the edge with the taken ID was overwritten by the batch"
+    );
+    store.delete_graph(&graph).expect("delete graph");
+}
+
+/// The members of the property-index manifest that belong to one index.
+fn index_keys(conn: &mut dyn redis::ConnectionLike, graph: &str, spec: &str) -> Vec<String> {
+    let prefix = format!("{}G:{{{graph}}}:propidx:{spec}\0", key_prefix());
+    let manifest: Vec<String> = redis::cmd("SMEMBERS")
+        .arg(format!("{}G:{{{graph}}}:_propidx", key_prefix()))
+        .query(conn)
+        .expect("read the index manifest");
+    manifest
+        .into_iter()
+        .filter(|key| key.starts_with(&prefix))
+        .collect()
+}
+
+/// Whether an index entry's key is still in the store.
+fn index_entry_exists(
+    conn: &mut dyn redis::ConnectionLike,
+    graph: &str,
+    spec: &str,
+    value: &str,
+) -> bool {
+    let exists: i64 = redis::cmd("EXISTS")
+        .arg(format!(
+            "{}G:{{{graph}}}:propidx:{spec}\0{value}",
+            key_prefix()
+        ))
+        .query(conn)
+        .expect("check an index entry");
+    exists == 1
+}
+
+/// Takes an index out of the registry as `drop_index`'s first step does, so
+/// the writes that follow no longer keep it.
+fn unregister_index(conn: &mut dyn redis::ConnectionLike, graph: &str, spec: &str) {
+    redis::cmd("SREM")
+        .arg(format!("{}G:{{{graph}}}:indexes", key_prefix()))
+        .arg(spec)
+        .query::<()>(conn)
+        .expect("unregister the index");
+}
+
+/// A node that changes its indexed value or is deleted between `drop_index`'s
+/// first step and its clean-up leaves none of the index's entries behind, and
+/// the same index made again lists only what the nodes hold.
+#[test]
+#[ignore = "requires a running Redis at GQL_REDIS_URL or REDIS_URL"]
+fn an_index_dropped_while_its_nodes_change_leaves_no_entry_behind() {
+    const SPEC: &str = "Item\0owner";
+    let store = store();
+    let graph = unique_graph("drop-index-during-writes");
+    store.create_graph(&graph).expect("create graph");
+    store
+        .create_index(&graph, "Item", "owner")
+        .expect("create index");
+    let moved = store
+        .create_node(
+            &graph,
+            vec!["Item".to_string()],
+            props(&[("owner", int(3))]),
+        )
+        .expect("create a node");
+    let gone = store
+        .create_node(
+            &graph,
+            vec!["Item".to_string()],
+            props(&[("owner", int(5))]),
+        )
+        .expect("create a node");
+
+    let mut conn = redis_conn();
+    unregister_index(&mut *conn, &graph, SPEC);
+    store
+        .set_node_properties(&graph, moved, props(&[("owner", int(4))]))
+        .expect("change the indexed value");
+    store
+        .delete_node(&graph, gone, true)
+        .expect("delete a node");
+    store
+        .drop_index(&graph, "Item", "owner")
+        .expect("drop index");
+
+    assert_eq!(
+        index_keys(&mut *conn, &graph, SPEC),
+        Vec::<String>::new(),
+        "the dropped index still has entries in the manifest"
+    );
+    for value in ["i:3", "i:5"] {
+        assert!(
+            !index_entry_exists(&mut *conn, &graph, SPEC, value),
+            "the dropped index still holds its entry for {value}"
+        );
+    }
+
+    store
+        .create_index(&graph, "Item", "owner")
+        .expect("create the index again");
+    for (value, expected) in [(3, vec![]), (5, vec![]), (4, vec![moved])] {
+        let found = store
+            .find_nodes_by_label_and_property(&graph, "Item", "owner", RangeQuery::Eq(&int(value)))
+            .expect("index lookup");
+        assert_eq!(found, expected, "the index made again, owner {value}");
+    }
+    store.delete_graph(&graph).expect("delete graph");
+}
+
+/// Making an index clears whatever a drop that stopped after its first step
+/// left of it, so the new index lists only what the nodes hold.
+#[test]
+#[ignore = "requires a running Redis at GQL_REDIS_URL or REDIS_URL"]
+fn an_index_made_again_clears_what_an_unfinished_drop_left() {
+    const SPEC: &str = "Item\0owner";
+    let store = store();
+    let graph = unique_graph("index-after-unfinished-drop");
+    store.create_graph(&graph).expect("create graph");
+    store
+        .create_index(&graph, "Item", "owner")
+        .expect("create index");
+    let moved = store
+        .create_node(
+            &graph,
+            vec!["Item".to_string()],
+            props(&[("owner", int(3))]),
+        )
+        .expect("create a node");
+
+    let mut conn = redis_conn();
+    unregister_index(&mut *conn, &graph, SPEC);
+    store
+        .set_node_properties(&graph, moved, props(&[("owner", int(4))]))
+        .expect("change the indexed value");
+    store
+        .create_index(&graph, "Item", "owner")
+        .expect("create the index again");
+
+    assert!(
+        !index_entry_exists(&mut *conn, &graph, SPEC, "i:3"),
+        "the index made again still lists the node under its old value"
+    );
+    assert_eq!(
+        index_keys(&mut *conn, &graph, SPEC),
+        vec![format!("{}G:{{{graph}}}:propidx:{SPEC}\0i:4", key_prefix())],
+        "the manifest of the index made again"
+    );
+    store.delete_graph(&graph).expect("delete graph");
+}
