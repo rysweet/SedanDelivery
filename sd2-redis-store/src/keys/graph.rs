@@ -44,6 +44,13 @@ pub(crate) fn key_indexes(g: &str) -> String {
     format!("G:{{{g}}}:indexes")
 }
 
+/// Property indexes being built: writers keep them up to date while
+/// `create_index` fills them, and queries do not use them until
+/// `create_index` moves them to `key_indexes`.
+pub(crate) fn key_indexes_building(g: &str) -> String {
+    format!("G:{{{g}}}:indexes_building")
+}
+
 /// Temporary marker set while `delete_graph` cleanup is in progress.
 /// Public reads treat a graph with this marker as already deleted, but the
 /// marker keeps the name reserved so cleanup can be retried after partial

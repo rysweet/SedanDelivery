@@ -2,15 +2,34 @@
 
 use cypher_core::error::StorageError;
 
+use redis::ConnectionLike;
+
 use crate::keys::{
-    key_edge, key_edge_seq, key_edges_set, key_graph_deleting, key_in, key_indexes, key_label,
-    key_label_names, key_node, key_node_seq, key_nodes_set, key_out, key_propidx_manifest,
-    key_reltype, key_reltype_names, IDX_SEP,
+    key_edge, key_edge_seq, key_edges_set, key_graph_deleting, key_graph_lock_fence, key_in,
+    key_indexes, key_indexes_building, key_label, key_label_names, key_node, key_node_seq,
+    key_nodes_set, key_out, key_propidx_manifest, key_reltype, key_reltype_names, IDX_SEP,
 };
 use crate::lock::WRITE_LOCK_TTL_MS;
+use crate::writes::commit::{run_commit, Commit};
 use crate::RedisGraphStore;
 
 impl RedisGraphStore {
+    /// Clears the `_deleting` marker of `graph` and moves its fence counter
+    /// on, in one step. Call it only after the graph name has left the
+    /// registry: an entity write that checked the graph before this step
+    /// then fails its fence guard, and one that checks it afterwards finds
+    /// the graph gone, so no write lands in the deleted graph.
+    pub(crate) fn clear_deleting_marker(
+        &self,
+        conn: &mut dyn ConnectionLike,
+        graph: &str,
+    ) -> Result<(), StorageError> {
+        let mut commit = Commit::new();
+        commit.del(&self.kp(key_graph_deleting(graph)));
+        commit.incr(&self.kp(key_graph_lock_fence(graph)));
+        run_commit(conn, &commit).map(|_| ())
+    }
+
     /// Delete a graph and all its data from Redis.
     ///
     /// This implementation is cluster-safe: it never uses SCAN (which cannot
@@ -87,6 +106,17 @@ impl RedisGraphStore {
                 });
             }
 
+            // Mark the graph as being deleted before collecting its keys.
+            // Entity writes take no lock but refuse to commit while the
+            // marker exists, so nothing is added after the collection below.
+            let deleting_key = self.kp(key_graph_deleting(name));
+            conn.renew_lock()?;
+            redis::cmd("SET")
+                .arg(&deleting_key)
+                .arg("1")
+                .query::<()>(conn.as_mut())
+                .map_err(crate::backend_storage_error)?;
+
             let node_ids: Vec<String> = redis::cmd("SMEMBERS")
                 .arg(self.kp(key_nodes_set(name)))
                 .query(conn.as_mut())
@@ -141,19 +171,13 @@ impl RedisGraphStore {
 
             // Build the list of all per-graph keys to delete.
             // Fixed keys (sequences, set manifests, registries, propidx manifest).
-            let deleting_key = self.kp(key_graph_deleting(name));
-            conn.renew_lock()?;
-            redis::cmd("SET")
-                .arg(&deleting_key)
-                .arg("1")
-                .query::<()>(conn.as_mut())
-                .map_err(crate::backend_storage_error)?;
             let mut keys: Vec<String> = vec![
                 self.kp(key_node_seq(name)),
                 self.kp(key_edge_seq(name)),
                 self.kp(key_nodes_set(name)),
                 self.kp(key_edges_set(name)),
                 self.kp(key_indexes(name)),
+                self.kp(key_indexes_building(name)),
                 self.kp(key_label_names(name)),
                 self.kp(key_reltype_names(name)),
                 self.kp(key_propidx_manifest(name)),
@@ -231,10 +255,7 @@ impl RedisGraphStore {
                 .arg(name)
                 .query::<()>(conn.as_mut())
                 .map_err(crate::backend_storage_error)?;
-            redis::cmd("DEL")
-                .arg(&deleting_key)
-                .query::<()>(conn.as_mut())
-                .map_err(crate::backend_storage_error)?;
+            self.clear_deleting_marker(conn.as_mut(), name)?;
 
             Ok(())
         })

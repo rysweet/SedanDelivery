@@ -156,3 +156,10 @@ GQL_REDIS_CLUSTER_NODES="redis://127.0.0.1:7100,redis://127.0.0.1:7101,redis://1
 VALKEY_PASSWORD='change-me' BOLT_PASSWORD='change-me' \
   ./scripts/test-resharding-resilience.sh
 ```
+
+## Addendum: Guarded Commits Without a Graph Write Lock
+
+Node and edge writes no longer take `G:{g}:write_lock`; each is one guarded
+commit (`src/writes/commit.rs`), and only graph-level operations take the
+lock. See the full addendum in `docs/ADR-005-cluster-pipeline-atomicity.md`
+at the repository root.

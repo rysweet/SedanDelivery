@@ -191,8 +191,8 @@ pub(crate) async fn handle_pull(
         } else {
             pending.cursor.saturating_add(n as usize).min(total)
         };
-        for i in pending.cursor..end {
-            messages.push(ServerMessage::Record(pending.records[i].clone()));
+        for record in pending.records.iter().take(end).skip(pending.cursor) {
+            messages.push(ServerMessage::Record(record.clone()));
         }
         pending.cursor = end;
     } else {

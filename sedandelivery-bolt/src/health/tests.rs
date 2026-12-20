@@ -92,7 +92,9 @@ impl GraphStore for FailingStore {
     ) -> Result<Vec<Option<EdgeData>>, StorageError> {
         self.0.get_edges_batch(graph, ids)
     }
-    delegate!(find_nodes_by_label(&self, graph: &str, label: &str) -> Result<Vec<NodeId>, StorageError>);
+    delegate!(
+        find_nodes_by_label(&self, graph: &str, label: &str) -> Result<Vec<NodeId>, StorageError>
+    );
     fn find_nodes_by_label_and_property(
         &self,
         graph: &str,
@@ -103,8 +105,12 @@ impl GraphStore for FailingStore {
         self.0
             .find_nodes_by_label_and_property(graph, label, property, range)
     }
-    delegate!(find_edges_by_type(&self, graph: &str, rel_type: &str) -> Result<Vec<EdgeId>, StorageError>);
-    delegate!(out_edges(&self, graph: &str, node_id: NodeId) -> Result<Vec<AdjEntry>, StorageError>);
+    delegate!(
+        find_edges_by_type(&self, graph: &str, rel_type: &str) -> Result<Vec<EdgeId>, StorageError>
+    );
+    delegate!(
+        out_edges(&self, graph: &str, node_id: NodeId) -> Result<Vec<AdjEntry>, StorageError>
+    );
     delegate!(in_edges(&self, graph: &str, node_id: NodeId) -> Result<Vec<AdjEntry>, StorageError>);
     fn out_edges_by_type(
         &self,
@@ -122,8 +128,12 @@ impl GraphStore for FailingStore {
     ) -> Result<Vec<AdjEntry>, StorageError> {
         self.0.in_edges_by_type(graph, node_id, rel_types)
     }
-    delegate!(out_edge_ids(&self, graph: &str, node_id: NodeId) -> Result<Vec<EdgeId>, StorageError>);
-    delegate!(in_edge_ids(&self, graph: &str, node_id: NodeId) -> Result<Vec<EdgeId>, StorageError>);
+    delegate!(
+        out_edge_ids(&self, graph: &str, node_id: NodeId) -> Result<Vec<EdgeId>, StorageError>
+    );
+    delegate!(
+        in_edge_ids(&self, graph: &str, node_id: NodeId) -> Result<Vec<EdgeId>, StorageError>
+    );
     delegate!(all_node_ids(&self, graph: &str) -> Result<Vec<NodeId>, StorageError>);
     delegate!(all_edge_ids(&self, graph: &str) -> Result<Vec<EdgeId>, StorageError>);
     fn create_node(
@@ -176,8 +186,12 @@ impl GraphStore for FailingStore {
     ) -> Result<(), StorageError> {
         self.0.replace_edge_properties(graph, id, properties)
     }
-    delegate!(remove_node_property(&self, graph: &str, id: NodeId, key: &str) -> Result<(), StorageError>);
-    delegate!(remove_edge_property(&self, graph: &str, id: EdgeId, key: &str) -> Result<(), StorageError>);
+    delegate!(
+        remove_node_property(&self, graph: &str, id: NodeId, key: &str) -> Result<(), StorageError>
+    );
+    delegate!(
+        remove_edge_property(&self, graph: &str, id: EdgeId, key: &str) -> Result<(), StorageError>
+    );
     fn add_node_labels(
         &self,
         graph: &str,

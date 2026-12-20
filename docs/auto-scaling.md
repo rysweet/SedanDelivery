@@ -157,9 +157,18 @@ The Container Apps subnet uses `/21` (2048 addresses) to provide headroom for KE
 
 When multiple Bolt replicas share the same Redis backend, concurrent writes to the same graph can conflict. SedanDelivery uses four mechanisms to prevent data corruption.
 
-### 1. Per-graph distributed locks
+### 1. Guarded commits and a graph-level lock
 
-Every write transaction acquires a distributed lock scoped to the target graph:
+Node and edge writes take no lock. Each write is one guarded commit: a Lua
+script that checks that the state the write was computed from is unchanged
+and only then applies every change, all in one step. Replicas writing to the
+same graph therefore do not wait for each other; a write that finds the state
+changed reads again and commits after the other writer. See
+[Cluster Write Safety](cluster-write-safety#guarded-commits).
+
+Graph-level operations (`create_graph`, `delete_graph`, `create_index`,
+`drop_index`, metadata repair, `finalize_delete`) acquire a distributed lock
+scoped to the target graph:
 
 ```
 SET G:{graphname}:write_lock <owner_id> NX PX 5000
@@ -168,7 +177,7 @@ SET G:{graphname}:write_lock <owner_id> NX PX 5000
 - `NX` — only set if the key does not exist (mutex semantics).
 - `PX 5000` — 5-second TTL auto-expires the lock if the holder crashes.
 - **CAS release** — the lock is released with a Lua script that checks the owner value before deleting, preventing a replica from releasing another replica's lock.
-- **CAS renew** — long-running same-graph writes renew that same lock token while they walk large manifests or batched mutations, and the write only reports success if it still proves ownership at release time.
+- **CAS renew** — long-running graph-level operations renew that same lock token while they walk large manifests, and the operation only reports success if it still proves ownership at release time.
 
 ```lua
 if redis.call("GET", KEYS[1]) == ARGV[1] then
@@ -178,7 +187,7 @@ else
 end
 ```
 
-Write concurrency within a single replica is further bounded by `BOLT_WRITE_CONCURRENCY` (default 128), limiting the number of concurrent write transactions that can compete for locks.
+Write concurrency within a single replica is further bounded by `BOLT_WRITE_CONCURRENCY` (default 128), limiting the number of concurrent write transactions.
 
 ### 2. Atomic delete_graph
 
@@ -279,7 +288,14 @@ The Bolt server exposes metrics on the health port (default 7688) at `/metrics`:
 | `redis_maxmemory_bytes` | Gauge | Configured memory limit (0 = unlimited). |
 | `redis_evicted_keys_total` | Counter | Cumulative evicted keys. Any increase is a warning. |
 
-Redis-backed deployments also emit graph write-lock coordination telemetry on the same endpoint. These are not primary KEDA triggers today, but they are useful when scale-out looks healthy and same-graph writes are still stalling:
+Redis-backed deployments also emit write coordination telemetry on the same endpoint. These are not primary KEDA triggers today, but they are useful when scale-out looks healthy and same-graph writes are still stalling. Node and edge writes take no lock; their retries are counted by:
+
+| Metric | Scaling relevance |
+|--------|-------------------|
+| `redis_write_commit_conflicts_total` | Rising faster than write throughput means many writers change the same nodes or edges at once and are taking turns. |
+| `redis_write_commit_exhausted_total` | Non-zero means writes gave up after their guards kept failing for 30 s; the hottest entities need attention. |
+
+The write-lock series cover graph-level operations only (`create_graph`, `delete_graph`, `create_index`, `drop_index`, metadata repair):
 
 | Metric | Scaling relevance |
 |--------|-------------------|
@@ -437,7 +453,7 @@ Three scenarios:
 
 | Scenario | Command | What it tests |
 |----------|---------|--------------|
-| `nodes` | `--scenario nodes --count 100000 --concurrency 1` | Bulk node creation throughput and p50/p95/p99 latency on one graph (same-graph writes serialize on the write lock) |
+| `nodes` | `--scenario nodes --count 100000 --concurrency 1` | Bulk node creation throughput and p50/p95/p99 latency on one graph |
 | `ramp` | `--scenario ramp --max-connections 2000 --duration 60` | Connection ramp from 10 to max; asserts zero failures below `BOLT_MAX_CONNECTIONS` |
 | `mixed` | `--scenario mixed --ratio 80 --concurrency 100 --duration 60` | Read/write mix (80/20 default) tracking errors and per-operation latency |
 

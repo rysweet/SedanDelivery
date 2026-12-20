@@ -164,15 +164,15 @@ results. Pass `--skip-cleanup` when the graph lives inside an ephemeral test
 environment that will be destroyed immediately after the run, such as the
 issue `#758` validator's temporary Docker Compose stacks.
 
-For the `nodes` scenario, all writes target one graph and therefore serialize
-on the graph write lock. Use `--concurrency 1` for clean 100K evidence runs;
-higher values are still allowed, but they measure lock contention more than
-steady-state bulk-write throughput.
+For the `nodes` scenario, all writes target one graph. Node writes take no
+graph lock, so higher `--concurrency` values measure concurrent same-graph
+write throughput; use `--concurrency 1` for runs comparable with older
+evidence.
 
 For the `mixed` scenario, use `--concurrency 8` for stable standalone-vs-cluster
-comparisons. Higher worker counts are useful when you want to study contention,
-but they can start surfacing write conflicts on standalone because every worker
-is still targeting one graph-level write lock.
+comparisons. Higher worker counts are useful when you want to study contention: workers
+that change the same entities take turns, which shows in
+`redis_write_commit_conflicts_total`.
 
 The mixed workload now uses a shared global operation counter when deciding
 read versus write operations. That keeps the aggregate `--ratio` honest even

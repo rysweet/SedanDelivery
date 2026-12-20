@@ -6,6 +6,8 @@ use redis::ConnectionLike;
 use cypher_core::error::StorageError;
 use cypher_core::types::Value;
 
+use crate::writes::commit::Commit;
+
 /// Extract a FanoutStore-injected ID from properties, if present.
 ///
 /// Looks for `key` in `properties`. If the value is `Value::Int(i)` with
@@ -42,33 +44,26 @@ pub(crate) fn clean_fanout_props(
     properties
 }
 
-/// Ensure a Redis sequence key is at least `floor`.
+/// Adds to `commit` a change that raises sequence key `seq_key` to at least
+/// `floor`.
 ///
 /// FanoutStore can inject explicit `_sd2_id` / `_sd2_eid` values. When that
 /// happens, subsequent auto-ID allocation must start above the injected floor
-/// or later `INCRBY` calls can reuse an already-written ID.
+/// or later `INCRBY` calls can reuse an already-written ID. The floor is
+/// raised inside the commit, so two writers raising it at once cannot lower
+/// it, and a floor that Redis could not `INCRBY` past is refused here.
 pub(crate) fn raise_sequence_floor(
-    conn: &mut dyn ConnectionLike,
+    commit: &mut Commit,
     seq_key: &str,
     floor: u64,
 ) -> Result<(), StorageError> {
-    let floor = i64::try_from(floor).map_err(|_| {
+    if i64::try_from(floor).is_err() {
         crate::record_backend_error();
-        StorageError::Backend {
+        return Err(StorageError::Backend {
             msg: format!("sequence floor {floor} exceeds i64::MAX"),
-        }
-    })?;
-    let current: Option<i64> = redis::cmd("GET")
-        .arg(seq_key)
-        .query(conn)
-        .map_err(crate::backend_storage_error)?;
-    if current.unwrap_or(0) < floor {
-        redis::cmd("SET")
-            .arg(seq_key)
-            .arg(floor)
-            .query::<()>(conn)
-            .map_err(crate::backend_storage_error)?;
+        });
     }
+    commit.raise_floor(seq_key, floor);
     Ok(())
 }
 
@@ -207,17 +202,27 @@ mod tests {
         assert!(cleaned.is_empty());
     }
 
-    // ── Mock-connection helpers for raise_sequence_floor / ensure_key_absent ──
+    // ── raise_sequence_floor and a mock connection for ensure_key_absent ──
 
     use redis::{Arg, Cmd, RedisResult, Value as RedisValue};
 
-    #[derive(Default)]
+    #[test]
+    fn raise_sequence_floor_adds_one_floor_change() {
+        let mut commit = Commit::new();
+        raise_sequence_floor(&mut commit, "seq", 100).unwrap();
+        assert_eq!(commit.args(), ["0", "1", "FLOOR", "1", "1", "100"]);
+    }
+
+    #[test]
+    fn raise_sequence_floor_rejects_floor_exceeding_i64_max() {
+        let mut commit = Commit::new();
+        let huge = (i64::MAX as u64) + 1;
+        let err = raise_sequence_floor(&mut commit, "seq", huge).unwrap_err();
+        assert!(matches!(err, StorageError::Backend { .. }));
+        assert!(commit.is_empty(), "a refused floor must add no change");
+    }
+
     struct ScriptedConn {
-        /// Map of first-arg command name to the response it returns.
-        /// For GET: if value is set in map, returns bulk(value); else Nil.
-        /// For SET/EXISTS/etc we track what was asked.
-        stored: std::collections::HashMap<String, i64>,
-        set_calls: Vec<(String, i64)>,
         exists_returns: Option<i64>,
     }
 
@@ -248,16 +253,6 @@ mod tests {
         fn req_command(&mut self, cmd: &Cmd) -> RedisResult<RedisValue> {
             let args = Self::command_args(cmd);
             match args[0].as_str() {
-                "GET" => match self.stored.get(&args[1]) {
-                    Some(v) => Ok(RedisValue::BulkString(v.to_string().into_bytes())),
-                    None => Ok(RedisValue::Nil),
-                },
-                "SET" => {
-                    let v: i64 = args[2].parse().unwrap();
-                    self.set_calls.push((args[1].clone(), v));
-                    self.stored.insert(args[1].clone(), v);
-                    Ok(RedisValue::Okay)
-                }
                 "EXISTS" => Ok(RedisValue::Int(self.exists_returns.unwrap_or(0))),
                 other => panic!("unexpected command {other:?}"),
             }
@@ -274,44 +269,9 @@ mod tests {
     }
 
     #[test]
-    fn raise_sequence_floor_rewrites_when_current_below_floor() {
-        let mut conn = ScriptedConn::default();
-        conn.stored.insert("seq".to_string(), 10);
-        raise_sequence_floor(&mut conn, "seq", 100).unwrap();
-        assert_eq!(conn.set_calls, vec![("seq".to_string(), 100)]);
-    }
-
-    #[test]
-    fn raise_sequence_floor_no_op_when_current_above_floor() {
-        let mut conn = ScriptedConn::default();
-        conn.stored.insert("seq".to_string(), 500);
-        raise_sequence_floor(&mut conn, "seq", 100).unwrap();
-        assert!(
-            conn.set_calls.is_empty(),
-            "no SET should be issued when floor is already met"
-        );
-    }
-
-    #[test]
-    fn raise_sequence_floor_writes_when_key_absent() {
-        let mut conn = ScriptedConn::default();
-        raise_sequence_floor(&mut conn, "seq", 50).unwrap();
-        assert_eq!(conn.set_calls, vec![("seq".to_string(), 50)]);
-    }
-
-    #[test]
-    fn raise_sequence_floor_rejects_floor_exceeding_i64_max() {
-        let mut conn = ScriptedConn::default();
-        let huge = (i64::MAX as u64) + 1;
-        let err = raise_sequence_floor(&mut conn, "seq", huge).unwrap_err();
-        assert!(matches!(err, StorageError::Backend { .. }));
-    }
-
-    #[test]
     fn ensure_key_absent_ok_when_not_present() {
         let mut conn = ScriptedConn {
             exists_returns: Some(0),
-            ..ScriptedConn::default()
         };
         ensure_key_absent(&mut conn, "node:42", "node", 42).unwrap();
     }
@@ -320,7 +280,6 @@ mod tests {
     fn ensure_key_absent_errors_when_present() {
         let mut conn = ScriptedConn {
             exists_returns: Some(1),
-            ..ScriptedConn::default()
         };
         let err = ensure_key_absent(&mut conn, "node:42", "node", 42).unwrap_err();
         match err {

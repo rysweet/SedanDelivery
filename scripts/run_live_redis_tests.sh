@@ -106,11 +106,11 @@ if [ "$SKIP_STANDALONE" != "1" ]; then
     fi
     ok "Standalone Valkey ready."
 
-    log "Running --ignored tests against standalone (cluster_write_path, metadata_audit)..."
+    log "Running --ignored tests against standalone (cluster_write_path, metadata_audit, concurrent_writers)..."
     set +e
     GQL_REDIS_URL="redis://127.0.0.1:${STANDALONE_PORT}" \
         cargo test -p sd2-redis-store --test cluster_write_path --test metadata_audit \
-        -- --ignored --nocapture ${CARGO_TEST_FLAGS}
+        --test concurrent_writers -- --ignored --nocapture ${CARGO_TEST_FLAGS}
     RC=$?
     set -e
     if [ "$RC" -ne 0 ]; then
@@ -181,13 +181,17 @@ if [ "$SKIP_CLUSTER" != "1" ]; then
 
     NODES_CSV="redis://127.0.0.1:${CLUSTER_PORT_BASE},redis://127.0.0.1:$((CLUSTER_PORT_BASE+1)),redis://127.0.0.1:$((CLUSTER_PORT_BASE+2))"
     # cluster_pipeline.rs is the only test file that *requires* cluster mode
-    # (it asserts GQL_REDIS_CLUSTER_NODES is set). The other --ignored test
+    # (it asserts GQL_REDIS_CLUSTER_NODES is set). concurrent_writers.rs runs
+    # here as well: with GQL_REDIS_CLUSTER_NODES set, its store runs in
+    # cluster mode and its own reads go through a cluster connection, while
+    # it still needs GQL_REDIS_URL set (any node). The other --ignored test
     # files (cluster_write_path, metadata_audit) read GQL_REDIS_URL and run
     # against the standalone phase above.
     log "Running cluster-mode --ignored tests (GQL_REDIS_CLUSTER_NODES=${NODES_CSV})..."
     set +e
+    GQL_REDIS_URL="redis://127.0.0.1:${CLUSTER_PORT_BASE}" \
     GQL_REDIS_CLUSTER_NODES="$NODES_CSV" \
-        cargo test -p sd2-redis-store --test cluster_pipeline \
+        cargo test -p sd2-redis-store --test cluster_pipeline --test concurrent_writers \
         -- --ignored --nocapture ${CARGO_TEST_FLAGS}
     RC=$?
     set -e
