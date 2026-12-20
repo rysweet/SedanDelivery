@@ -362,10 +362,7 @@ fn choose_output_alias_copies_true_branch_result() {
             alias: Identifier::new("check"),
         }),
         if_true: Box::new(Operator::Project {
-            items: vec![(
-                Expr::Str("hello".into()),
-                Some(Identifier::new("src")),
-            )],
+            items: vec![(Expr::Str("hello".into()), Some(Identifier::new("src")))],
             child: Box::new(Operator::SingleRow),
         }),
         if_false: None,
@@ -405,10 +402,7 @@ fn choose_output_alias_copies_false_branch_result() {
             alias: Identifier::new("check"),
         }),
         if_true: Box::new(Operator::Project {
-            items: vec![(
-                Expr::Str("nope".into()),
-                Some(Identifier::new("x")),
-            )],
+            items: vec![(Expr::Str("nope".into()), Some(Identifier::new("x")))],
             child: Box::new(Operator::SingleRow),
         }),
         if_false: Some(Box::new(Operator::Project {
@@ -457,10 +451,7 @@ fn choose_no_else_with_output_alias_copies_false_alias() {
             alias: Identifier::new("check"),
         }),
         if_true: Box::new(Operator::Project {
-            items: vec![(
-                Expr::Str("x".into()),
-                Some(Identifier::new("tb")),
-            )],
+            items: vec![(Expr::Str("x".into()), Some(Identifier::new("tb")))],
             child: Box::new(Operator::SingleRow),
         }),
         if_false: None,
@@ -508,17 +499,11 @@ fn choose_batch_executes_true_and_false_branches() {
             alias: Identifier::new("check"),
         }),
         if_true: Box::new(Operator::Project {
-            items: vec![(
-                Expr::Str("matched".into()),
-                Some(Identifier::new("r")),
-            )],
+            items: vec![(Expr::Str("matched".into()), Some(Identifier::new("r")))],
             child: Box::new(Operator::SingleRow),
         }),
         if_false: Some(Box::new(Operator::Project {
-            items: vec![(
-                Expr::Str("unmatched".into()),
-                Some(Identifier::new("r")),
-            )],
+            items: vec![(Expr::Str("unmatched".into()), Some(Identifier::new("r")))],
             child: Box::new(Operator::SingleRow),
         })),
         child: Box::new(Operator::NodeScan {
@@ -566,17 +551,11 @@ fn choose_false_branch_when_predicate_always_empty() {
             alias: Identifier::new("check"),
         }),
         if_true: Box::new(Operator::Project {
-            items: vec![(
-                Expr::Str("true_hit".into()),
-                Some(Identifier::new("r")),
-            )],
+            items: vec![(Expr::Str("true_hit".into()), Some(Identifier::new("r")))],
             child: Box::new(Operator::SingleRow),
         }),
         if_false: Some(Box::new(Operator::Project {
-            items: vec![(
-                Expr::Str("false_hit".into()),
-                Some(Identifier::new("r")),
-            )],
+            items: vec![(Expr::Str("false_hit".into()), Some(Identifier::new("r")))],
             child: Box::new(Operator::SingleRow),
         })),
         child: Box::new(Operator::NodeScan {
@@ -590,7 +569,10 @@ fn choose_false_branch_when_predicate_always_empty() {
 
     let mut budget = ExecutionBudget::unlimited();
     let result = executor.execute("g", &plan, &mut budget).unwrap();
-    assert!(!result.rows.is_empty(), "should produce rows from false branch");
+    assert!(
+        !result.rows.is_empty(),
+        "should produce rows from false branch"
+    );
     // No row should have "true_hit".
     for row in &result.rows {
         assert_ne!(
@@ -626,10 +608,7 @@ fn choose_map_default_branch_catches_unmatched() {
             (
                 Some(Value::Str(r#"__.hasLabel("Software")"#.into())),
                 Box::new(Operator::Project {
-                    items: vec![(
-                        Expr::Str("sw".into()),
-                        Some(Identifier::new("result")),
-                    )],
+                    items: vec![(Expr::Str("sw".into()), Some(Identifier::new("result")))],
                     child: Box::new(Operator::SingleRow),
                 }),
                 None,
@@ -637,10 +616,7 @@ fn choose_map_default_branch_catches_unmatched() {
             (
                 None, // default branch
                 Box::new(Operator::Project {
-                    items: vec![(
-                        Expr::Str("default".into()),
-                        Some(Identifier::new("result")),
-                    )],
+                    items: vec![(Expr::Str("default".into()), Some(Identifier::new("result")))],
                     child: Box::new(Operator::SingleRow),
                 }),
                 None,
@@ -689,10 +665,7 @@ fn choose_map_no_default_identity_passthrough() {
         options: vec![(
             Some(Value::Str(r#"__.hasLabel("NOPE")"#.into())),
             Box::new(Operator::Project {
-                items: vec![(
-                    Expr::Str("nope".into()),
-                    Some(Identifier::new("result")),
-                )],
+                items: vec![(Expr::Str("nope".into()), Some(Identifier::new("result")))],
                 child: Box::new(Operator::SingleRow),
             }),
             None,
@@ -722,9 +695,7 @@ fn choose_map_unproductive_catches_null_selector() {
     // Node has property "name" but NOT "val" — selector on "val" is unproductive.
     let mut p = IndexMap::new();
     p.insert("name".to_string(), Value::Str("test".into()));
-    store
-        .create_node("g", vec!["T".to_string()], p)
-        .unwrap();
+    store.create_node("g", vec!["T".to_string()], p).unwrap();
 
     let executor = QueryExecutor::new(&store).with_gremlin_mode();
 
@@ -737,10 +708,7 @@ fn choose_map_unproductive_catches_null_selector() {
             (
                 Some(Value::Int(1)),
                 Box::new(Operator::Project {
-                    items: vec![(
-                        Expr::Str("matched".into()),
-                        Some(Identifier::new("result")),
-                    )],
+                    items: vec![(Expr::Str("matched".into()), Some(Identifier::new("result")))],
                     child: Box::new(Operator::SingleRow),
                 }),
                 None,
@@ -795,10 +763,7 @@ fn choose_map_pick_any_matches_any_value() {
         options: vec![(
             Some(Value::Str("Pick.any".into())),
             Box::new(Operator::Project {
-                items: vec![(
-                    Expr::Str("any_hit".into()),
-                    Some(Identifier::new("result")),
-                )],
+                items: vec![(Expr::Str("any_hit".into()), Some(Identifier::new("result")))],
                 child: Box::new(Operator::SingleRow),
             }),
             None,
@@ -830,9 +795,7 @@ fn choose_map_matches_has_property_value() {
     let store = make_store();
     let mut p = IndexMap::new();
     p.insert("color".to_string(), Value::Str("red".into()));
-    store
-        .create_node("g", vec!["T".to_string()], p)
-        .unwrap();
+    store.create_node("g", vec!["T".to_string()], p).unwrap();
 
     let executor = QueryExecutor::new(&store).with_gremlin_mode();
 
@@ -844,10 +807,7 @@ fn choose_map_matches_has_property_value() {
             (
                 Some(Value::Str(r#"__.has("color","blue")"#.into())),
                 Box::new(Operator::Project {
-                    items: vec![(
-                        Expr::Str("blue".into()),
-                        Some(Identifier::new("result")),
-                    )],
+                    items: vec![(Expr::Str("blue".into()), Some(Identifier::new("result")))],
                     child: Box::new(Operator::SingleRow),
                 }),
                 None,
@@ -855,10 +815,7 @@ fn choose_map_matches_has_property_value() {
             (
                 Some(Value::Str(r#"__.has("color","red")"#.into())),
                 Box::new(Operator::Project {
-                    items: vec![(
-                        Expr::Str("red".into()),
-                        Some(Identifier::new("result")),
-                    )],
+                    items: vec![(Expr::Str("red".into()), Some(Identifier::new("result")))],
                     child: Box::new(Operator::SingleRow),
                 }),
                 None,
@@ -899,10 +856,7 @@ fn choose_map_output_alias_copies_branch_alias() {
         options: vec![(
             Some(Value::Str(r#"__.hasLabel("Software")"#.into())),
             Box::new(Operator::Project {
-                items: vec![(
-                    Expr::Str("found".into()),
-                    Some(Identifier::new("src")),
-                )],
+                items: vec![(Expr::Str("found".into()), Some(Identifier::new("src")))],
                 child: Box::new(Operator::SingleRow),
             }),
             Some(Identifier::new("src")),
@@ -1021,10 +975,7 @@ fn coalesce_merges_original_row_keys() {
 
     let plan = Operator::Coalesce {
         alternatives: vec![Operator::Project {
-            items: vec![(
-                Expr::Str("extra".into()),
-                Some(Identifier::new("added")),
-            )],
+            items: vec![(Expr::Str("extra".into()), Some(Identifier::new("added")))],
             child: Box::new(Operator::SingleRow),
         }],
         child: Box::new(Operator::NodeScan {
@@ -1066,10 +1017,7 @@ fn coalesce_handles_multiple_input_rows() {
 
     let plan = Operator::Coalesce {
         alternatives: vec![Operator::Project {
-            items: vec![(
-                Expr::Str("ok".into()),
-                Some(Identifier::new("val")),
-            )],
+            items: vec![(Expr::Str("ok".into()), Some(Identifier::new("val")))],
             child: Box::new(Operator::SingleRow),
         }],
         child: Box::new(Operator::NodeScan {
@@ -3623,7 +3571,7 @@ fn choose_output_alias_unifies_branches() {
 }
 
 #[test]
-fn coalesce_all_empty_drops_traverser() {
+fn coalesce_all_empty_drops_traverser_short_aliases() {
     let store = make_store();
     store
         .create_node("g", vec!["A".to_string()], IndexMap::new())
