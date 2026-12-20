@@ -13,17 +13,14 @@ mod locks;
 
 pub(crate) use adj::{decode_adj, encode_adj};
 pub(crate) use graph::{
-    key_edge, key_edge_seq, key_edges_set, key_graph_deleting, key_in, key_indexes, key_label,
-    key_label_names, key_node, key_node_seq, key_nodes_set, key_out, key_reltype,
-    key_reltype_names,
+    key_edge, key_edge_seq, key_edges_set, key_graph_deleting, key_in, key_indexes,
+    key_indexes_building, key_label, key_label_names, key_node, key_node_seq, key_nodes_set,
+    key_out, key_reltype, key_reltype_names,
 };
 pub(crate) use index::{
     key_propidx, key_propidx_manifest, key_propidx_prefix, value_to_index_key, IDX_SEP,
 };
-pub(crate) use locks::{
-    key_batch_edge_write_lock, key_batch_node_write_lock, key_edge_id_write_lock,
-    key_edge_write_lock, key_graph_lock, key_graph_lock_fence, key_node_write_lock, KEY_GRAPHS,
-};
+pub(crate) use locks::{key_graph_lock, key_graph_lock_fence, KEY_GRAPHS};
 
 #[cfg(test)]
 mod tests {
@@ -47,11 +44,6 @@ mod tests {
         assert!(key_edges_set(g).contains(&tag));
         assert!(key_indexes(g).contains(&tag));
         assert!(key_graph_lock(g).contains(&tag));
-        assert!(key_node_write_lock(g, 1).contains(&tag));
-        assert!(key_edge_id_write_lock(g, 1).contains(&tag));
-        assert!(key_edge_write_lock(g, 1, 2, "R").contains(&tag));
-        assert!(key_batch_node_write_lock(g).contains(&tag));
-        assert!(key_batch_edge_write_lock(g).contains(&tag));
         assert!(key_graph_deleting(g).contains(&tag));
         assert!(key_label_names(g).contains(&tag));
         assert!(key_reltype_names(g).contains(&tag));

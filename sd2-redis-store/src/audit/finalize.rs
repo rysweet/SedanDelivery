@@ -13,8 +13,10 @@
 //! 1. Run a fresh audit pass under the per-graph write lock so a concurrent
 //!    re-creation does not race a stale finalize call.
 //! 2. Refuse the operation unless `report.deleting_orphaned == true`.
-//! 3. Delete the `_deleting` marker key.
-//! 4. Remove the graph name from the global registry.
+//! 3. Remove the graph name from the global registry.
+//! 4. Delete the `_deleting` marker key and move the graph's fence counter
+//!    on, in one step, so no entity write that checked the graph earlier
+//!    can land afterwards.
 //!
 //! See `docs/cluster-write-safety.md` for the runbook entry and
 //! `docs/admin-api.md` for the REST contract.
@@ -82,10 +84,7 @@ impl RedisGraphStore {
                 .arg(graph)
                 .query(conn.as_mut())
                 .map_err(crate::backend_storage_error)?;
-            redis::cmd("DEL")
-                .arg(&deleting_key)
-                .query::<i64>(conn.as_mut())
-                .map_err(crate::backend_storage_error)?;
+            self.clear_deleting_marker(conn.as_mut(), graph)?;
 
             Ok(FinalizeDeleteReport {
                 graph: graph.to_string(),

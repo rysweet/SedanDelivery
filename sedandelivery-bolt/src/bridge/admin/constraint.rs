@@ -126,10 +126,9 @@ fn parse_constraint_label_property(original: &str) -> Option<(String, String)> {
     // Look for FOR ... REQUIRE or ON ... ASSERT
     let (label_section_start, prop_keyword) = if let Some(for_pos) = upper.find("FOR ") {
         (for_pos, "REQUIRE ")
-    } else if let Some(on_pos) = upper.find("ON ") {
-        (on_pos, "ASSERT ")
     } else {
-        return None;
+        let on_pos = upper.find("ON ")?;
+        (on_pos, "ASSERT ")
     };
 
     let prop_start = upper.find(prop_keyword)?;

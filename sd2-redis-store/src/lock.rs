@@ -20,14 +20,12 @@
 //! # Fence tokens
 //!
 //! For the per-graph write lock the [`acquire_with_fence`] helper additionally
-//! returns a monotonically increasing `fence` value taken from the fence
-//! counter key. This token is threaded through the Lua-atomic hot-write
-//! scripts (see `writes::nodes::create`, `writes::edges::create`) which
-//! refuse to run when the stored fence has moved past the writer's expected
-//! value — closing the partial-late-write window where a stalled writer
-//! whose lease was stolen could otherwise land stale mutations after the
-//! new lease holder has begun running. See `docs/cluster-write-safety.md`
-//! and ADR-005.
+//! bumps a monotonically increasing `fence` counter. Only graph-level
+//! operations (create and delete graph, create and drop index, metadata
+//! repair) take this lock. Entity writes take no lock at all: each one is a
+//! guarded commit (see `writes::commit`) that checks, inside one script, that
+//! the state it read is unchanged, so a stalled writer cannot land a late
+//! write over newer state. See `docs/cluster-write-safety.md`.
 
 use std::sync::OnceLock;
 
@@ -192,13 +190,6 @@ pub fn renew(
 
 /// Write-lock TTL used by all read-modify-write operations (milliseconds).
 pub const WRITE_LOCK_TTL_MS: u64 = 5_000;
-
-/// Batch writes keep graph-level serialization but tolerate a longer lock wait.
-///
-/// Concurrent UNWIND CREATE requests can hold the same-graph write lock long
-/// enough that the default 3x50 ms retry window fails under normal load.
-pub const BATCH_WRITE_MAX_RETRIES: u32 = 12;
-pub const BATCH_WRITE_RETRY_DELAY_MS: u64 = 100;
 
 #[cfg(test)]
 mod tests {

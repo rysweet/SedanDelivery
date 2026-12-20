@@ -25,7 +25,7 @@ tower         = { version = "0.5", features = ["limit"] }
 tower-http    = { version = "0.7", features = ["cors", "trace"] }
 indexmap      = { workspace = true }
 jiff          = { workspace = true }
-jsonwebtoken  = { version = "10", features = ["rust_crypto"] }
+jsonwebtoken  = { version = "10", features = ["aws_lc_rs"] }
 ureq          = { version = "3", features = ["json"] }
 governor      = "0.10"
 metrics       = "0.24"

@@ -17,6 +17,21 @@ use crate::error_metrics::record_backend_error;
 use crate::keys::{decode_adj, key_edge, key_node};
 use crate::RedisGraphStore;
 
+/// A node as read, with the stored text of its fields.
+pub(crate) struct StoredNode {
+    pub(crate) node: NodeData,
+    pub(crate) labels_json: String,
+    pub(crate) props_json: String,
+}
+
+impl StoredNode {
+    /// Adds guards that the node's `labels` and `props` are still as read.
+    pub(crate) fn guard(&self, commit: &mut crate::writes::commit::Commit, node_key: &str) {
+        commit.field_is(node_key, "labels", Some(&self.labels_json));
+        commit.field_is(node_key, "props", Some(&self.props_json));
+    }
+}
+
 impl RedisGraphStore {
     /// Read a node hash from Redis; returns `None` if the key is absent.
     pub(crate) fn read_node(
@@ -25,6 +40,19 @@ impl RedisGraphStore {
         g: &str,
         id: u64,
     ) -> Result<Option<NodeData>, StorageError> {
+        Ok(self
+            .read_node_stored(conn, g, id)?
+            .map(|stored| stored.node))
+    }
+
+    /// Read a node hash together with the stored text of its `labels` and
+    /// `props` fields, which a guarded commit checks are unchanged.
+    pub(crate) fn read_node_stored(
+        &self,
+        conn: &mut dyn ConnectionLike,
+        g: &str,
+        id: u64,
+    ) -> Result<Option<StoredNode>, StorageError> {
         let key = self.kp(key_node(g, id));
         let fields: Vec<Option<String>> = redis::cmd("HMGET")
             .arg(&key)
@@ -40,10 +68,14 @@ impl RedisGraphStore {
                         msg: format!("labels: {e}"),
                     })?;
                 let properties = json_to_props(props_json)?;
-                Ok(Some(NodeData {
-                    id: NodeId(id),
-                    labels,
-                    properties,
+                Ok(Some(StoredNode {
+                    node: NodeData {
+                        id: NodeId(id),
+                        labels,
+                        properties,
+                    },
+                    labels_json: labels_json.clone(),
+                    props_json: props_json.clone(),
                 }))
             }
             _ => {
@@ -141,6 +173,17 @@ impl RedisGraphStore {
         g: &str,
         id: u64,
     ) -> Result<Option<EdgeData>, StorageError> {
+        Ok(self.read_edge_stored(conn, g, id)?.map(|(edge, _)| edge))
+    }
+
+    /// Read an edge hash together with the stored text of its `props` field,
+    /// which a guarded commit checks is unchanged.
+    pub(crate) fn read_edge_stored(
+        &self,
+        conn: &mut dyn ConnectionLike,
+        g: &str,
+        id: u64,
+    ) -> Result<Option<(EdgeData, String)>, StorageError> {
         let key = self.kp(key_edge(g, id));
         let fields: Vec<Option<String>> = redis::cmd("HMGET")
             .arg(&key)
@@ -169,13 +212,16 @@ impl RedisGraphStore {
                             })?,
                     );
                 let properties = json_to_props(props_json)?;
-                Ok(Some(EdgeData {
-                    id: EdgeId(id),
-                    rel_type: rel_type.clone(),
-                    src,
-                    dst,
-                    properties,
-                }))
+                Ok(Some((
+                    EdgeData {
+                        id: EdgeId(id),
+                        rel_type: rel_type.clone(),
+                        src,
+                        dst,
+                        properties,
+                    },
+                    props_json.clone(),
+                )))
             }
             (None, None, None, None) => Ok(None),
             _ => {
