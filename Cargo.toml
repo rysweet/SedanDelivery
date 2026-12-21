@@ -56,7 +56,7 @@ regex = "1.10"
 typed-arena  = "2.0"
 
 # Temporal types
-jiff         = "0.2"
+jiff         = "1.1"
 
 # Short inline strings for labels, rel-types, and property keys (avoid heap alloc for <23 bytes)
 smol_str     = "0.3"
